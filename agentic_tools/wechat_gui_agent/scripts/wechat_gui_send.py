@@ -2537,8 +2537,13 @@ def read_composer_text(env: dict[str, str]) -> str:
             raise RuntimeError("WECHAT_COMPOSE_VERIFY_FAILED: clipboard verification probe unavailable")
         run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], env=env)
         run(["xdotool", "key", "--clearmodifiers", "ctrl+c"], env=env)
-        time.sleep(0.2)
-        copied = run(["xclip", "-selection", "clipboard", "-o"], env=env).stdout
+        # A busy client may transfer clipboard ownership after the first read.
+        # Poll only the selection; never repeat Paste, Copy, or Send here.
+        for _ in range(8):
+            time.sleep(0.2)
+            copied = run(["xclip", "-selection", "clipboard", "-o"], env=env).stdout
+            if copied != marker:
+                break
         run(["xdotool", "key", "--clearmodifiers", "ctrl+End"], env=env)
         if copied == marker:
             raise RuntimeError("WECHAT_COMPOSE_VERIFY_FAILED: WeChat did not copy text from its composer")

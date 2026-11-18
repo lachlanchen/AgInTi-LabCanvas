@@ -1695,6 +1695,9 @@ def process_one(queue: Path, chat: str, *, send: bool, send_targets: Path = DEFA
     except SourceMessageRecalled:
         log_worker_event("source-recalled", task)
         return True
+    except WorkerTurnSuperseded:
+        log_worker_event("superseded-before-agent", task)
+        return True
     except Exception as exc:
         result_text = f"Worker failed before completion: {type(exc).__name__}: {str(exc)[:800]}"
         result = private_worker_failure_result(result_text)
@@ -2874,6 +2877,10 @@ def worker_result_has_delivery_content(result: dict[str, Any]) -> bool:
 
 class SourceMessageRecalled(RuntimeError):
     """Stop remaining delivery without retrying a withdrawn request."""
+
+
+class WorkerTurnSuperseded(RuntimeError):
+    """This claim no longer owns an up-to-date request."""
 
 
 def send_result_with_retries(
@@ -7388,32 +7395,54 @@ def requeue_if_task_interrupted_during_run(queue: Path, task: dict[str, Any]) ->
                 continue
             if not current.get("interruption_pending"):
                 return False
+            if not same_worker_claim(current, task):
+                return True
             if not interruption_is_newer_than_claim(current, task):
                 task["interruption_pending"] = False
                 task["interruption_handled_at"] = now_text
                 task["interruption_handled_by"] = str(task.get("worker_id") or worker_identity())
                 task["interruption_handled_count"] = int(current.get("interruption_count") or len(task_interruptions(current)))
                 return False
-            current["status"] = "pending"
-            current["expires_at"] = queue_deadline_iso(DEFAULT_PENDING_TASK_TTL_SECONDS)
-            current["reprocess_requested_at"] = now_text
-            current["reprocess_reason"] = "interruption_arrived_during_worker_turn"
-            current["stale_result_suppressed_at"] = now_text
-            current.pop("claimed_at", None)
-            current.pop("worker_id", None)
-            current.pop("result", None)
-            tasks[index] = current
+            prepare_interrupted_requeue(current, now_text)
             write_tasks(queue, tasks)
             return True
     return False
 
 
+def interruption_cursor(task: dict[str, Any]) -> list[Any]:
+    entries = task_interruptions(task)
+    last = entries[-1] if entries else {}
+    source = last["source"] if isinstance(last.get("source"), dict) else {}
+    return [len(entries), last.get("incoming_task_id"), source.get("server_id"), source.get("local_id")]
+
+
 def interruption_is_newer_than_claim(current: dict[str, Any], claimed_task: dict[str, Any]) -> bool:
+    if "claimed_interruption_cursor" in claimed_task:
+        return interruption_cursor(current) != claimed_task["claimed_interruption_cursor"]
+    # Existing claims predate the message cursor.
     last_interrupt = parse_iso_datetime(str(current.get("last_interruption_at") or ""))
     claimed_at = parse_iso_datetime(str(claimed_task.get("claimed_at") or current.get("claimed_at") or ""))
     if not last_interrupt or not claimed_at:
         return False
     return last_interrupt > claimed_at
+
+
+def same_worker_claim(current: dict[str, Any], claimed: dict[str, Any]) -> bool:
+    return (
+        current.get("status") == CLAIMED_STATUS
+        and task_execution_generation(current) == task_execution_generation(claimed)
+        and current.get("worker_id") == claimed.get("worker_id")
+    )
+
+
+def prepare_interrupted_requeue(current: dict[str, Any], now_text: str) -> None:
+    current["status"] = "pending"
+    current["expires_at"] = queue_deadline_iso(DEFAULT_PENDING_TASK_TTL_SECONDS)
+    current["reprocess_requested_at"] = now_text
+    current["reprocess_reason"] = "interruption_arrived_during_worker_turn"
+    current["stale_result_suppressed_at"] = now_text
+    for key in ("claimed_at", "worker_id", "result"):
+        current.pop(key, None)
 
 
 def claim_next_pending(path: Path) -> dict[str, Any] | None:
@@ -7543,6 +7572,7 @@ def claim_next_pending(path: Path) -> dict[str, Any] | None:
         task["execution_generation"] = task_execution_generation(task) + 1
         task["worker_id"] = worker_id
         task["claimed_at"] = now_text
+        task["claimed_interruption_cursor"] = interruption_cursor(task)
         task.pop("send_errors", None)
         tasks[index] = task
         write_tasks(path, tasks)
@@ -9093,18 +9123,15 @@ def task_claim_is_current(path: Path, claimed: dict[str, Any]) -> bool:
         )
     if not isinstance(current, dict):
         return False
-    return bool(
-        task_execution_generation(current) == task_execution_generation(claimed)
-        and str(current.get("worker_id") or "")
-        == str(claimed.get("worker_id") or "")
-        and str(current.get("status") or "") == CLAIMED_STATUS
-    )
+    return same_worker_claim(current, claimed)
 
 
 def merge_concurrent_task_interruptions(current: dict[str, Any], updated: dict[str, Any]) -> dict[str, Any]:
     """Preserve monitor-owned interruptions when a worker saves an older snapshot."""
 
     merged = dict(updated)
+    if isinstance(updated.get("interruptions"), list):
+        merged["interruptions"] = list(updated["interruptions"])
     known_ids = {
         str(item.get("incoming_task_id") or "")
         for item in task_interruptions(merged)
@@ -9174,13 +9201,20 @@ def merge_concurrent_task_interruptions(current: dict[str, Any], updated: dict[s
     return merged
 
 
-def rewrite_task(path: Path, updated: dict[str, Any]) -> bool:
+def rewrite_task(path: Path, updated: dict[str, Any], *, before_agent: bool = False) -> bool:
     lock_path = path.with_suffix(path.suffix + ".lock")
     with lock_path.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         tasks = read_tasks(path)
         for index, task in enumerate(tasks):
             if task.get("id") == updated.get("id"):
+                if before_agent:
+                    if not same_worker_claim(task, updated):
+                        raise WorkerTurnSuperseded()
+                    if task.get("interruption_pending") and interruption_is_newer_than_claim(task, updated):
+                        prepare_interrupted_requeue(task, datetime.now().isoformat(timespec="seconds"))
+                        write_tasks(path, tasks)
+                        raise WorkerTurnSuperseded()
                 current_generation = task_execution_generation(task)
                 updated_generation = task_execution_generation(updated)
                 if current_generation != updated_generation:
@@ -9204,7 +9238,7 @@ def rewrite_task(path: Path, updated: dict[str, Any]) -> bool:
         return False
 
 
-def persist_task_progress(task: dict[str, Any]) -> bool:
+def persist_task_progress(task: dict[str, Any], *, before_agent: bool = False) -> bool:
     queue_path = str(task.get("queue_path") or "")
     if not queue_path:
         return True
@@ -9215,7 +9249,9 @@ def persist_task_progress(task: dict[str, Any]) -> bool:
     if not path.exists():
         return False
     try:
-        return rewrite_task(path, task)
+        return rewrite_task(path, task, before_agent=before_agent)
+    except WorkerTurnSuperseded:
+        raise
     except Exception as exc:
         task.setdefault("progress_persist_errors", []).append(
             {
@@ -9567,7 +9603,7 @@ def run_task_orchestrator(task: dict[str, Any], policy: dict[str, Any]) -> str:
     }
     # This heartbeat makes an active routine and its artifact directory
     # recoverable even when preflight has nothing additional to persist.
-    persist_task_progress(task)
+    persist_task_progress(task, before_agent=True)
     terminal_publish = recover_verified_publish_delivery_result(task)
     if terminal_publish is not None:
         task["orchestrator"]["last_action"] = "recover_terminal_lazyedit_publish"
@@ -9609,7 +9645,8 @@ def run_task_orchestrator(task: dict[str, Any], policy: dict[str, Any]) -> str:
         raise SourceMessageRecalled("source_message_recalled")
     if preflight:
         task["preflight"] = preflight
-        persist_task_progress(task)
+    # Yield before spending a model turn on instructions superseded during intake.
+    persist_task_progress(task, before_agent=True)
     shipinhao_delivery = run_verified_shipinhao_delivery_synthesis(task, policy)
     if shipinhao_delivery is not None:
         task["orchestrator"]["last_action"] = "deliver_verified_shipinhao_source"

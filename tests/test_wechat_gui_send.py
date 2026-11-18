@@ -1937,9 +1937,10 @@ class WeChatGuiSendTests(unittest.TestCase):
     def test_read_composer_requires_new_copy_not_old_paste_clipboard(self):
         module = load_wechat_gui_send()
         marker = "labcanvas-clipboard-probe-fixed"
-        for copied, error in ((marker, "did not copy"), ("actual reply", None)):
-            with self.subTest(copied=copied):
-                reads = iter([marker, copied])
+        for copies, error in (([marker] * 8, "did not copy"), (["actual reply"], None),
+                              ([marker, marker, "actual reply"], None)):
+            with self.subTest(copies=copies):
+                reads = iter([marker, *copies])
                 process = mock.Mock()
                 process.poll.return_value = None
                 calls = []
@@ -1959,7 +1960,8 @@ class WeChatGuiSendTests(unittest.TestCase):
                         self.assertEqual(module.read_composer_text({}), "actual reply")
                 process.stdin.write.assert_called_once_with(marker)
                 process.terminate.assert_called_once()
-                self.assertIn(["xdotool", "key", "--clearmodifiers", "ctrl+c"], calls)
+                self.assertEqual(calls.count(["xdotool", "key", "--clearmodifiers", "ctrl+c"]), 1)
+                self.assertFalse(any("Return" in command for command in calls))
 
     def test_read_composer_rejects_clipboard_owner_race(self):
         module = load_wechat_gui_send()

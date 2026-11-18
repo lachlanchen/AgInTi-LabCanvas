@@ -631,6 +631,11 @@ between verification and Copy Link. Public-mirror fallback still requires
 strong transcript/caption agreement with card evidence; matching metadata and
 duration alone are discovery evidence and must never pass media identity.
 
+On Linux, captions behind a translucent share menu can appear on the same OCR
+line as the menu action. The reader separates distant words, then requires one
+complete Copy Link label and a freshly copied Channels URL. If it fails, inspect
+the private menu capture before requesting a resend or retrying the original task.
+
 Official Account shares also include short text, image albums and mixed media.
 Preserve native original images, per-card identity and explicit page coverage;
 do not equate missing article text with missing source evidence. The

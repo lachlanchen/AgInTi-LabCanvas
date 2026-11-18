@@ -299,6 +299,10 @@ turn result is suppressed when necessary, and the exact per-chat Codex session
 is resumed with all updates before its next execution turn. The current CLI
 `codex exec` call is one request/response turn; it cannot inject bytes into a
 tool call already running, so the durable queue is the interruption boundary.
+When diagnosing a slow reply, compare the source and follow-up times with
+`stale_result_suppressed_at`, the execution generation, and `claimed_at`.
+The last claim can be a second pass. Subtracting it from the original creation
+time alone overstates the time spent waiting for an available worker.
 
 For WeCom quoted messages, the transport preserves two separate fields: the
 new outer message and `quote_text`. The parser accepts native quote author and

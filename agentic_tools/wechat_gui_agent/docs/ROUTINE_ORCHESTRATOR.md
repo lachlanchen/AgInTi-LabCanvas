@@ -24,6 +24,11 @@ same user intent plus a routine contract. Follow-up WeChat messages in the same
 chat append as task interruptions, so the reused worker session can revise the
 plan or continue the routine instead of starting a disconnected hardcoded task.
 
+Each claim snapshots the latest interruption's identity. After source preparation
+the worker checks that snapshot under the queue lock. A new follow-up returns the
+updated request to the queue before an obsolete model turn starts. Follow-ups
+during an already-running model turn are checked again before delivery.
+
 Quoted messages keep their own sender, server ID, and embedded source payload.
 An explicit quote must never be replaced by the newest same-chat artifact.
 Keep consecutive quotes distinct in the message ledger, even when the agent

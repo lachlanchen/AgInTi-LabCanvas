@@ -435,23 +435,24 @@ def copy_link_menu_candidates(tsv_text: str) -> list[dict[str, Any]]:
         rows.setdefault(key, []).append(item)
     candidates: list[dict[str, Any]] = []
     accepted = {"复制链接", "複製連結", "複製鏈接", "copylink"}
-    # PSM 6 can retain the exact menu label as one high-confidence word while
-    # grouping unrelated nearby player text into the same OCR line.  Accept
-    # only a complete token here; substring matches remain forbidden.
-    for item in items:
-        normalized_word = re.sub(
-            r"[^0-9a-z\u3400-\u9fff]+", "", str(item["text"]).casefold()
-        )
-        if normalized_word in accepted:
-            candidates.append(
-                {
-                    "label": str(item["text"]),
-                    "center_x": int(item["left"]) + int(item["width"]) / 2.0,
-                    "center_y": int(item["top"]) + int(item["height"]) / 2.0,
-                }
-            )
+    # The translucent menu and background captions can share a TSV line.
+    # Split on a visual gap, then require the entire spatial label to match.
+    labels: list[list[dict[str, Any]]] = []
     for words in rows.values():
         words.sort(key=lambda item: int(item["left"]))
+        group: list[dict[str, Any]] = []
+        for word in words:
+            if group:
+                prev = group[-1]
+                gap = word["left"] - (prev["left"] + prev["width"])
+                height = min(prev["height"], word["height"])
+                overlap = min(prev["top"] + prev["height"], word["top"] + word["height"]) - max(prev["top"], word["top"])
+                if gap > height or overlap < height / 2:
+                    labels.append(group)
+                    group = []
+            group.append(word)
+        labels.append(group)
+    for words in labels:
         label = "".join(str(item["text"]) for item in words)
         normalized = re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", label.casefold())
         if normalized not in accepted:

@@ -76,6 +76,19 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                "5\t1\t1\t1\t1\t1\t800\t820\t100\t20\t95\t复制链接后分享\n")
         self.assertEqual(module.copy_link_menu_candidates(tsv), [])
 
+    def test_split_copy_link_on_translucent_menu_with_background_caption(self):
+        module = load_module()
+        tsv = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+               "5\t1\t1\t1\t8\t1\t0\t537\t189\t81\t56\tbackground\n"
+               "5\t1\t1\t1\t8\t2\t318\t547\t95\t41\t96\t复制\n"
+               "5\t1\t1\t1\t8\t3\t415\t547\t65\t41\t96\t链接\n")
+        self.assertEqual(module.copy_link_menu_candidates(tsv), [
+            {"label": "复制链接", "center_x": 399, "center_y": 567.5},
+        ])
+        continuation = "5\t1\t1\t1\t8\t4\t482\t547\t95\t41\t96\t后分享\n"
+        self.assertEqual(module.copy_link_menu_candidates(tsv + continuation), [])
+        self.assertEqual(module.copy_link_menu_candidates(tsv.replace("415\t547", "600\t547")), [])
+
     def test_native_copy_waits_for_fresh_asynchronous_clipboard(self):
         module = load_module()
         tsv = ('level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'

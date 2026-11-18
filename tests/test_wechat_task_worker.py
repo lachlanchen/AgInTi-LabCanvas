@@ -12337,6 +12337,44 @@ stderr: noisy internal trace
         self.assertFalse(claimed_task["interruption_pending"])
         self.assertEqual(claimed_task["interruption_handled_count"], 1)
 
+    def test_preflight_yields_to_same_second_followup_before_model_and_preserves_successor(self):
+        worker = load_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            worker.write_tasks(queue, [{"id": "turn", "chat": "Shares", "status": "pending",
+                                        "request": "Read the article."}])
+            claimed = worker.claim_next_pending(queue)
+            claimed["queue_path"] = str(queue)
+            claimed["interruptions"] = []
+            current = dict(claimed, interruption_pending=True, last_interruption_at=claimed["claimed_at"],
+                           request="Read the article and compare its evidence.",
+                           interruptions=[{"incoming_task_id": "followup", "source": {"local_id": 2},
+                                           "request_excerpt": "Compare its evidence."}])
+            worker.write_tasks(queue, [current])
+            for _ in range(2):
+                worker.persist_task_progress(claimed)
+                self.assertEqual(claimed["interruptions"], [])
+                saved, = worker.read_tasks(queue)
+                self.assertTrue(saved["interruption_pending"])
+                self.assertEqual(saved["interruptions"], current["interruptions"])
+                self.assertEqual(saved["request"].count("Compare its evidence."), 1)
+            with self.assertRaises(worker.WorkerTurnSuperseded):
+                worker.persist_task_progress(claimed, before_agent=True)
+            pending, = worker.read_tasks(queue)
+            self.assertEqual((pending["status"], pending["interruptions"]), ("pending", current["interruptions"]))
+            successor = worker.claim_next_pending(queue)
+            self.assertTrue(worker.requeue_if_task_interrupted_during_run(queue, claimed))
+            self.assertEqual(worker.read_tasks(queue), [successor])
+            self.assertFalse(worker.requeue_if_task_interrupted_during_run(queue, successor))
+
+    def test_followup_is_detected_even_when_interruption_window_is_full(self):
+        worker = load_worker()
+        def turn(start):
+            return {"interruptions": [{"incoming_task_id": str(i)} for i in range(start, start + 20)]}
+        claimed = turn(0)
+        claimed["claimed_interruption_cursor"] = worker.interruption_cursor(claimed)
+        self.assertTrue(worker.interruption_is_newer_than_claim(turn(1), claimed))
+
     def test_generated_video_stage_permissions_allow_requested_publish_platforms_only(self) -> None:
         worker = load_worker()
         task = {
