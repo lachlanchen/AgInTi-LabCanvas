@@ -304,6 +304,12 @@ When diagnosing a slow reply, compare the source and follow-up times with
 The last claim can be a second pass. Subtracting it from the original creation
 time alone overstates the time spent waiting for an available worker.
 
+When Codex is unavailable, distinguish the provider exit status from completion
+of the user's request. For a missing text reply to shared articles, the repair
+turn can use verified excerpts matched to every current article URL. LabCanvas
+owns delivery; a backend statement that it sent something is not a receipt.
+Tasks requiring missing evidence, further research, or files retain tool access.
+
 For WeCom quoted messages, the transport preserves two separate fields: the
 new outer message and `quote_text`. The parser accepts native quote author and
 content nodes, collapsed `reply`/`refer`/`quote` nodes, and Android

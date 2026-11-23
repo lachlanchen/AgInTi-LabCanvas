@@ -208,6 +208,13 @@ def recover_task_sources(
     card = extract_article_card_profile(source_text)
     cards = extract_article_cards(source_text)
     profiles = {article_identity_key(item["url"]): item for item in cards}
+    url_keys = {article_identity_key(url) for url in urls}
+    for followup in interrupted_article_cards(task):
+        key = article_identity_key(followup["url"])
+        profiles.setdefault(key, followup)
+        if key not in url_keys:
+            url_keys.add(key)
+            urls.append(followup["url"])
     articles: list[dict[str, Any]] = []
     for index, url in enumerate(urls[:3], start=1):
         articles.append(
@@ -544,19 +551,25 @@ def extract_article_cards(text: str) -> list[dict[str, Any]]:
         root = parse_xml(match.group())
         if root is None:
             continue
-        url = normalize_wechat_article_url(root.findtext("url", ""))
-        if urlparse.urlsplit(url).hostname != "mp.weixin.qq.com":
-            continue
-        share = root.find("mmreadershare")
-        images = [node.text or "" for node in root.findall("mmreadershare/firstimageinfo/cdn_url")]
-        if not images and share is not None:
-            images = [share.findtext("coverpicimageurl", "")]
-        count = safe_int(root.findtext("mmreadershare/piccount", "")) or len(images)
-        cards.append({"url": url, "title": root.findtext("title", ""),
-                      "author": root.findtext("sourcedisplayname", ""), "description": root.findtext("des", ""),
-                      "item_show_type": root.findtext("mmreadershare/itemshowtype", ""),
-                      "image_count": count, "image_urls": [u for u in images if u.startswith(("https://", "http://"))]})
+        card = native_article_card(root)
+        if card:
+            cards.append(card)
     return cards
+
+
+def native_article_card(root) -> dict[str, Any] | None:
+    url = normalize_wechat_article_url(root.findtext("url", ""))
+    if urlparse.urlsplit(url).hostname != "mp.weixin.qq.com":
+        return None
+    share = root.find("mmreadershare")
+    images = [node.text or "" for node in root.findall("mmreadershare/firstimageinfo/cdn_url")]
+    if not images and share is not None:
+        images = [share.findtext("coverpicimageurl", "")]
+    count = safe_int(root.findtext("mmreadershare/piccount", "")) or len(images)
+    return {"url": url, "title": root.findtext("title", ""),
+            "author": root.findtext("sourcedisplayname", ""), "description": root.findtext("des", ""),
+            "item_show_type": root.findtext("mmreadershare/itemshowtype", ""),
+            "image_count": count, "image_urls": [u for u in images if u.startswith(("https://", "http://"))]}
 
 
 def article_identity(url: str) -> dict[str, str]:
@@ -625,6 +638,36 @@ def build_shipinhao_recovery_packet(text: str) -> dict[str, Any]:
         "verification_requested": False,
         "write_actions_allowed": False,
     }
+
+
+def interrupted_article_cards(task: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only direct article cards on exact, same-chat follow-up rows are new sources."""
+    from wechat_forwarded_messages import parse_xml
+
+    primary = task.get("source") if isinstance(task.get("source"), dict) else {}
+    found = []
+    for update in task.get("interruptions") or []:
+        src = update.get("source") if isinstance(update, dict) else None
+        if not isinstance(src, dict) or not task.get("chat") or src.get("chat") != task["chat"]:
+            continue
+        if any(not src.get(k) or src[k] != primary.get(k) for k in ("message_table", "message_db")):
+            continue
+        if src.get("kind") != "file/link" or not src.get("server_id") or not src.get("local_id"):
+            continue
+        for row in update.get("context") or []:
+            if not isinstance(row, dict) or any(
+                str(row.get(k) or "") != str(src[k]) for k in ("local_id", "server_id", "message_db")
+            ):
+                continue
+            content = str(row.get("content") or "")
+            root = parse_xml(content)
+            app = None if root is None else (root if root.tag == "appmsg" else root.find("appmsg"))
+            if app is not None and app.findtext("type", "").strip() == "5":
+                card = native_article_card(app)
+                if card:
+                    found.append(card)
+            break
+    return found
 
 
 def task_source_text(task: dict[str, Any]) -> str:

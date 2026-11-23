@@ -635,6 +635,9 @@ On Linux, captions behind a translucent share menu can appear on the same OCR
 line as the menu action. The reader separates distant words, then requires one
 complete Copy Link label and a freshly copied Channels URL. If it fails, inspect
 the private menu capture before requesting a resend or retrying the original task.
+An exact link can still fail with `yuanbao_login_required`. Renew the separate
+downloader login and reuse the saved card. Restarting WeChat or switching models
+does not renew that login.
 
 Official Account shares also include short text, image albums and mixed media.
 Preserve native original images, per-card identity and explicit page coverage;

@@ -28,6 +28,8 @@ Each claim snapshots the latest interruption's identity. After source preparatio
 the worker checks that snapshot under the queue lock. A new follow-up returns the
 updated request to the queue before an obsolete model turn starts. Follow-ups
 during an already-running model turn are checked again before delivery.
+For consecutive Official Account shares, source preparation includes the exact
+article row from each same-chat interruption. Nearby history is excluded.
 
 Quoted messages keep their own sender, server ID, and embedded source payload.
 An explicit quote must never be replaced by the newest same-chat artifact.

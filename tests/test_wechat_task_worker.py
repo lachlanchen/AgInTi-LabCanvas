@@ -1099,6 +1099,25 @@ This hypothesis still needs validation.
         self.assertEqual(task["retained_article_reply"]["item_ids"], ["source-1", "reprocess:sources"])
         self.assertEqual(task["preflight"]["wechat_source_recovery"]["articles"][0]["source_quality"], "full_article")
 
+    def test_prepared_article_repair_only_uses_complete_exact_evidence(self):
+        worker = load_worker()
+        urls = ["https://mp.weixin.qq.com/s/first", "https://mp.weixin.qq.com/s/second"]
+        items = [{"kind": "source", "item_id": str(i), "text": "[WeChat link] url: " + u}
+                 for i, u in enumerate(urls)]
+        articles = [{"requested_url": u, "body_excerpt": f"Source evidence {i}"} for i, u in enumerate(urls)]
+        task = {"routine": {"id": "research_summary"}, "preflight": {"wechat_source_recovery": {"articles": articles}}}
+        audit = {"missing": [{"kind": "reply"}]}
+        with (mock.patch.object(worker, "completion_coverage_items", return_value=items),
+              mock.patch.object(worker, "synthesize_source_article_reply", return_value="answer") as generate):
+            self.assertEqual(worker.prepared_article_reply_repair(task, {}, audit), "answer")
+            evidence = generate.call_args.args[-1]
+            self.assertEqual([a["body"] for a in evidence], ["Source evidence 0", "Source evidence 1"])
+            self.assertEqual({a["quality"] for a in evidence}, {"visible_text_excerpt"})
+            self.assertIsNone(worker.prepared_article_reply_repair(task, {}, {"missing": [{"kind": "artifact"}]}))
+            articles.pop()
+            self.assertIsNone(worker.prepared_article_reply_repair(task, {}, audit))
+            generate.assert_called_once()
+
     def test_zero_coverage_cannot_be_delivered_as_a_completed_partial_answer(self) -> None:
         worker = load_worker()
         task = {"id": "unanswered"}

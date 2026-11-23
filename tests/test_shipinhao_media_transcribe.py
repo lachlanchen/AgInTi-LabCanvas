@@ -93,6 +93,18 @@ class ShipinhaoMediaTranscribeTests(unittest.TestCase):
         self.assertEqual(profile["object_id"], "sph-Ae2UMH6gqr")
         self.assertEqual(profile["media_urls"], [])
 
+    def test_exact_share_reports_separate_downloader_login_blocker(self):
+        module = load_module()
+        with mock.patch.object(sys, "path", [str(Path(module.__file__).parent), *sys.path]):
+            from shipinhao_share_link_resolver import ShareLinkResolutionError
+        denied = ShareLinkResolutionError("expired", code="yuanbao_login_required")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(module, "resolve_sph_share_profile", side_effect=denied):
+            result = module.run_pipeline("https://weixin.qq.com/sph/test1234", Path(tmp) / "out",
+                                         cache_root=Path(tmp) / "cache", public_mirror_recovery=False)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failure_stage"], "share_resolver")
+        self.assertEqual(result["error_code"], "yuanbao_login_required")
+
     def test_current_share_link_is_not_cross_matched_to_older_finder_xml(self) -> None:
         module = load_module()
         source = (

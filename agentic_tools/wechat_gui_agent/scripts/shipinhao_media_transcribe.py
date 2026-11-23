@@ -1478,6 +1478,7 @@ def run_pipeline(
         native_object_id = str(profile["object_id"])
         profile.update(share_url=recovered[0], share_token=recovered[0].rsplit("/", 1)[-1])
     share_resolution_warning = ""
+    login_required = False
     share_url = str(profile.get("share_url") or "").strip()
     if share_url:
         try:
@@ -1485,6 +1486,7 @@ def run_pipeline(
             if native_object_id:
                 profile.update(object_id=native_object_id, identity_key=native_object_id)
         except Exception as exc:
+            login_required = getattr(exc, "error_code", "") == "yuanbao_login_required"
             share_resolution_warning = f"exact share-link resolution was unavailable: {type(exc).__name__}: {str(exc)[:300]}"
     public_profile = {key: value for key, value in profile.items() if key not in {"media_urls", "cover_urls"}}
     result: dict[str, Any] = {
@@ -1544,6 +1546,8 @@ def run_pipeline(
                 result["cover_path"] = cover["path"]
             if not safe_urls and not captured_audio and not can_recover_public_mirror:
                 result["error"] = "the exact Finder card contains no allowlisted media URL"
+                if login_required:
+                    mark_downloader_login_required(result)
                 return write_result(result, output_dir)
             result = process_locked(
                 result,
@@ -1567,10 +1571,19 @@ def run_pipeline(
         result["status"] = "failed"
         result["failure_stage"] = str(result.pop("pipeline_stage", "pipeline"))
         result["error"] = f"{type(exc).__name__}: {str(exc)[:700]}"
+        if login_required and result["failure_stage"] in {"download", "media_resolution"}:
+            mark_downloader_login_required(result)
     if capture_metadata.get("video_path"):
         result["capture_video_path"] = str(capture_metadata["video_path"])
         result["capture_video_sha256"] = str(capture_metadata.get("video_sha256") or "")
     return write_result(result, output_dir)
+
+
+def mark_downloader_login_required(result: dict[str, Any]) -> None:
+    result.update(status="failed", failure_stage="share_resolver", error_code="yuanbao_login_required",
+                  error="Yuanbao downloader login required; no verified source media is available.",
+                  agent_next_action="Keep the exact saved source. The owner can renew the separate "
+                  "Yuanbao login and retry it. No WeChat login or resend is needed.")
 
 
 def process_locked(

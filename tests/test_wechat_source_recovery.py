@@ -99,6 +99,28 @@ class WeChatSourceRecoveryTests(unittest.TestCase):
             self.assertTrue(Path(source['agent_context_path']).is_file())
             self.assertEqual(result['status'], 'partial')
 
+    def test_followup_article_recovery_is_bound_to_exact_same_chat_native_rows(self):
+        r = load_recovery()
+        def card(name):
+            return f'<msg><appmsg><type>5</type><title>{name}</title><url>https://mp.weixin.qq.com/s/{name}</url></appmsg></msg>'
+        src = {"chat": "group", "message_db": "db", "message_table": "table",
+               "kind": "file/link", "local_id": 3, "server_id": "third"}
+        row = dict(src, content=card("second"))
+        context = [dict(row, local_id=2, content=card("history")), row]
+        update = {"source": src, "context": context}
+        foreign = {"source": dict(src, chat="elsewhere"), "context": [dict(row, content=card("foreign"))]}
+        task = {"chat": "group", "source": dict(src, local_id=1, server_id="first"),
+                "request": card("first"), "interruptions": [foreign, update, update]}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            r, "recover_mp_weixin_article", return_value={"source_quality": "full_article"}
+        ) as recover:
+            r.recover_task_sources(task, Path(tmp))
+        self.assertEqual([c.kwargs["card_profile"]["title"] for c in recover.call_args_list], ["first", "second"])
+        self.assertEqual(r.interrupted_article_cards(dict(task, interruptions=[
+            dict(update, source=dict(src, message_table="other")),
+            dict(update, context=[dict(row, server_id="different")]),
+        ])), [])
+
     def test_multiple_native_cards_keep_their_own_title_author_and_images(self):
         recovery = load_recovery()
         cards = ''.join(f'<appmsg><title>{name}</title><url>https://mp.weixin.qq.com/s/{name}</url><sourcedisplayname>{name} author</sourcedisplayname></appmsg>' for name in ('first','second'))
