@@ -27,6 +27,29 @@ SPEC.loader.exec_module(audit)
 
 
 class WeChatCompletionAuditTests(unittest.TestCase):
+    def test_audit_inherits_chat_provider_without_credits_or_worker_permissions(self) -> None:
+        task = self.task()
+        task.update(agent_backend="aginti", session_scope="private-test-chat",
+                    agent_backend_config={"_backends": {"aginti": {"provider": "deepseek"}},
+                                          "workspace_read_paths": ["/not-needed-by-audit"],
+                                          "agent_fallbacks": {"fallback_on_timeout": True,
+                                                              "purchased_credit_retry": True}})
+        items = audit.coverage_items(task)
+        runner = mock.Mock(return_value={"ok": True, "message": json.dumps({
+            "covered_item_ids": [item["item_id"] for item in items], "missing": []})})
+        with mock.patch.dict("os.environ", {"WECHAT_AGENT_FORCE_BACKEND": ""}):
+            result = audit.run_completion_audit_batch(task, {"message": "done"}, items, runner=runner)
+        args = runner.call_args.kwargs
+        self.assertEqual((args["backend"], args["chat_name"], args["sandbox"]),
+                         ("aginti", "private-test-chat", "read-only"))
+        config = args["backend_config"]
+        self.assertTrue(config["agent_fallbacks"]["fallback_on_timeout"])
+        self.assertFalse(config["agent_fallbacks"]["purchased_credit_retry"])
+        self.assertEqual(config["_backends"]["aginti"]["provider"], "deepseek")
+        self.assertNotIn("workspace_read_paths", config)
+        self.assertTrue(task["agent_backend_config"]["agent_fallbacks"]["purchased_credit_retry"])
+        self.assertEqual(result["backend"], "aginti")
+
     def test_batch_audit_does_not_assume_original_reply_was_delivered(self) -> None:
         task = self.task()
         prompt = audit.completion_audit_prompt(

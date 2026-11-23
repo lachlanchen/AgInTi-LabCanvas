@@ -710,7 +710,7 @@ def run_completion_audit(
         return {
             "status": "unavailable",
             "model": "",
-            "backend": select_agent_backend({}),
+            "backend": select_agent_backend(task),
             "coverage_complete": not deterministic_missing,
             "expected_item_ids": expected_ids,
             "covered_item_ids": covered_ids,
@@ -815,11 +815,22 @@ def run_completion_audit_batch(
     """Audit a bounded numbered slice without dropping rows from long bursts."""
     prompt = completion_audit_prompt(task, result, items)
     reasoning_effort = completion_audit_reasoning_effort(task, result, items)
+    primary = select_agent_backend(task)
+    config = task.get("agent_backend_config") or {}
+    config = config if isinstance(config, dict) else {}
+    # Share provider routing, not the worker's writable workspace or task tools.
+    routing = {k: config[k] for k in ("_backends", "backends", "backend_configs") if k in config}
+    fallbacks = config.get("agent_fallbacks") or {}
+    routing["agent_fallbacks"] = {
+        "fallback_to_aginti": True,
+        **(fallbacks if isinstance(fallbacks, dict) else {}),
+        "purchased_credit_retry": False,
+    }
     try:
         response = runner(
             prompt,
-            backend=select_agent_backend({}),
-            chat_name=str(task.get("chat") or "wechat-chat"),
+            backend=primary,
+            chat_name=str(task.get("session_scope") or task.get("chat") or "wechat-chat"),
             role="completion_audit",
             model=os.environ.get("WECHAT_COMPLETION_AUDIT_MODEL", DEFAULT_MODEL),
             reasoning_effort=reasoning_effort,
@@ -837,12 +848,7 @@ def run_completion_audit_batch(
                 DEFAULT_FALLBACK_MODEL,
             ),
             fallback_reasoning_effort=reasoning_effort,
-            backend_config={
-                "agent_fallbacks": {
-                    "fallback_to_aginti": True,
-                    "purchased_credit_retry": True,
-                }
-            },
+            backend_config=routing,
         )
     except Exception as exc:
         return unavailable_audit(items, exc)
@@ -894,7 +900,7 @@ def run_completion_audit_batch(
     return {
         "status": "checked",
         "model": str(response.get("model") or DEFAULT_MODEL),
-        "backend": str(response.get("backend") or select_agent_backend({})),
+        "backend": str(response.get("backend") or primary),
         "coverage_complete": not missing,
         "expected_item_ids": expected_ids,
         "covered_item_ids": covered_ids,
