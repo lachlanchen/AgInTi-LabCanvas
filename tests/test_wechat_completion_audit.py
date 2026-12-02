@@ -27,6 +27,18 @@ SPEC.loader.exec_module(audit)
 
 
 class WeChatCompletionAuditTests(unittest.TestCase):
+    def test_pdf_card_is_input_not_a_requested_delivery(self) -> None:
+        file = {"item_id":"one", "text":"[WeChat file] title: article.pdf extension: pdf size_bytes: 120"}
+        request = {"item_id":"two", "text":"Please send a PDF review."}
+        self.assertFalse(audit.explicit_pdf_requested([file]))
+        self.assertEqual(audit.first_pdf_item_id([file, request]), "two")
+        required = {"item_id":"one", "kind":"artifact", "requirement":"Return a PDF"}
+        grounded, rejected = audit.ground_model_missing_requirements({}, [file], [required])
+        self.assertFalse(grounded)
+        self.assertEqual(rejected, {"one"})
+        grounded, _ = audit.ground_model_missing_requirements({}, [file, request], [dict(required, item_id="two")])
+        self.assertTrue(grounded)
+
     def test_audit_inherits_chat_provider_without_credits_or_worker_permissions(self) -> None:
         task = self.task()
         task.update(agent_backend="aginti", session_scope="private-test-chat",

@@ -116,6 +116,10 @@ class WeChatSourceRecoveryTests(unittest.TestCase):
         ) as recover:
             r.recover_task_sources(task, Path(tmp))
         self.assertEqual([c.kwargs["card_profile"]["title"] for c in recover.call_args_list], ["first", "second"])
+        batched = dict(update, message_ledger=[dict(src, local_id=2, server_id="middle"), dict(src, chat="elsewhere", local_id=4)],
+                       context=[dict(row, local_id=2, server_id="middle", content=card("middle")), *context])
+        self.assertEqual([c["title"] for c in r.interrupted_article_cards(dict(task, interruptions=[batched]))],
+                         ["middle", "second"])
         self.assertEqual(r.interrupted_article_cards(dict(task, interruptions=[
             dict(update, source=dict(src, message_table="other")),
             dict(update, context=[dict(row, server_id="different")]),

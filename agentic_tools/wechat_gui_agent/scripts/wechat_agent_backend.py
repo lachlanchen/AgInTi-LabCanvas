@@ -1023,7 +1023,7 @@ def run_aginti_session(
                 and aginti_context_exhausted_result(result)
             ):
                 recovery_reason = "context_exhausted"
-            if recovery_reason:
+            if recovery_reason and not result.get("checkpoint_unverified") and not result.get("checkpoint_resume_attempted"):
                 clear_aginti_session_id(key, expected_session_id=previous_id)
                 new_session_id = f"web-agent-labcanvas-{uuid.uuid4()}" if reuse else ""
                 result = run_aginti_provider_chain(
@@ -1093,6 +1093,7 @@ def run_aginti_provider_chain(
     }
     chain_session_id = previous_id or new_session_id
     next_provider_prompt = prompt
+    resume_checkpoint = False
     for index, provider in enumerate(providers):
         continue_existing = bool(previous_id or index > 0)
         result = run_aginti_provider_once(
@@ -1108,8 +1109,9 @@ def run_aginti_provider_chain(
             provider=provider,
             session_id=chain_session_id if continue_existing else "",
             new_session_id="" if continue_existing else chain_session_id,
+            resume_checkpoint=resume_checkpoint,
         )
-        if index > 0 and not previous_id and aginti_missing_session_result(result):
+        if index > 0 and not previous_id and not resume_checkpoint and aginti_missing_session_result(result):
             result = run_aginti_provider_once(
                 prompt,
                 chat_name=chat_name,
@@ -1127,6 +1129,11 @@ def run_aginti_provider_chain(
             result["missing_fallback_session_recovered"] = True
         chain_session_id = str(result.get("thread_id") or chain_session_id)
         retry_mode = aginti_provider_retry_mode(result)
+        if (retry_mode == "resume_durable_state" and is_response_only_agent_role(role)
+                and backend_config.get("machine_mode", True) and not backend_config.get("allow_mcp")):
+            # This machine profile disables shell, files, auxiliary tools and MCP.
+            # Supplying the original text cannot duplicate an external action.
+            retry_mode = "retry_text_only"
         provider_attempts.append(
             {
                 "provider": provider,
@@ -1140,17 +1147,29 @@ def run_aginti_provider_chain(
         )
         result["resumed"] = bool(previous_id)
         result["fallback_continued_same_session"] = bool(index > 0)
+        if resume_checkpoint:
+            result["checkpoint_resume_attempted"] = True
         result["provider"] = provider
         result["provider_attempts"] = provider_attempts
         if result.get("ok"):
             return result
         if index + 1 >= len(providers) or not retry_mode:
             return result
-        next_provider_prompt = (
-            aginti_provider_pre_inference_prompt(prompt)
-            if retry_mode == "replay_current_request"
-            else aginti_provider_handoff_prompt()
-        )
+        resume_checkpoint = retry_mode == "resume_durable_state"
+        if resume_checkpoint:
+            # A timeout may precede saving the current turn on a reused thread.
+            # Never continue the prior task, or replay an uncertain side effect.
+            goal = aginti_prompt(next_provider_prompt, chat_name=chat_name, role=role, model=model,
+                                reasoning_effort=reasoning_effort, sandbox=sandbox, backend_config=backend_config)
+            cwd = aginti_workdir_from_config(backend_config, workdir)
+            if not aginti_durable_session_exists(chain_session_id, workdir=cwd, expected_goal=goal):
+                result["checkpoint_unverified"] = True
+                return result
+            next_provider_prompt = prompt
+        elif retry_mode == "retry_text_only":
+            next_provider_prompt = prompt
+        else:
+            next_provider_prompt = aginti_provider_pre_inference_prompt(prompt)
     return result
 
 
@@ -1168,6 +1187,7 @@ def run_aginti_provider_once(
     provider: str,
     session_id: str = "",
     new_session_id: str = "",
+    resume_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Run one explicit AgInTi provider without replaying task side effects."""
 
@@ -1220,6 +1240,10 @@ def run_aginti_provider_once(
         sandbox=sandbox,
         backend_config=backend_config,
     )
+    if resume_checkpoint:
+        # AgInTi recognizes a bare continuation without revising the active
+        # goal. A role preamble here would turn the handoff into a new task.
+        wrapped_prompt = "Continue the current task."
     machine_mode = bool(backend_config.get("machine_mode", True))
     configured_prompt_mode = str(
         backend_config.get("prompt_mode") or aginti_env_value("PROMPT_MODE")
@@ -1425,14 +1449,6 @@ def aginti_provider_pre_inference_prompt(prompt: str) -> str:
         "below as authoritative even if older session history discusses a similar task. "
         "Do not revive or answer the older request.\n\n"
         f"Exact current request:\n{prompt}"
-    )
-
-
-def aginti_provider_handoff_prompt() -> str:
-    return (
-        "Provider handoff: resume the exact durable goal and current session state. "
-        "Inspect existing tool evidence before acting, preserve every user requirement, do not repeat completed side effects, "
-        "and finish the smallest remaining work with a concise verified chat response or concrete blocker."
     )
 
 
@@ -2282,7 +2298,7 @@ def read_aginti_session_id(key: str) -> str:
             return str(entry.get("thread_id") or "")
 
 
-def aginti_durable_session_exists(session_id: str, *, workdir: Path) -> bool:
+def aginti_durable_session_exists(session_id: str, *, workdir: Path, expected_goal: str | None = None) -> bool:
     """Keep interrupted work only when an exact workspace pointer has saved state."""
     if not re.fullmatch(r"[0-9A-Za-z_-]+", session_id):
         return False
@@ -2300,7 +2316,17 @@ def aginti_durable_session_exists(session_id: str, *, workdir: Path) -> bool:
         state_dir = Path(directory).resolve()
         if state_dir.name != session_id:
             return False
-        return load_json_dict(state_dir / "state.json").get("sessionId") == session_id
+        state = load_json_dict(state_dir / "state.json")
+        if state.get("sessionId") != session_id:
+            return False
+        if expected_goal is None:
+            return True
+        contract = (state.get("meta") or {}).get("goalContract") or {}
+        return (
+            bool(expected_goal.strip()) and str(state.get("goal") or "").strip() == expected_goal.strip()
+            and contract.get("status") not in {"completed", "cancelled", "canceled"}
+            and str(contract.get("activeGoal") or expected_goal).strip() == expected_goal.strip()
+        )
     except (OSError, ValueError):
         return False
 

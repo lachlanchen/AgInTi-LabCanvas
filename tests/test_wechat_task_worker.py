@@ -1117,6 +1117,9 @@ This hypothesis still needs validation.
             articles.pop()
             self.assertIsNone(worker.prepared_article_reply_repair(task, {}, audit))
             generate.assert_called_once()
+            articles.append({"requested_url": urls[1], "description": "Only the verified card description"})
+            self.assertEqual(worker.prepared_article_reply_repair(task, {}, audit), "answer")
+            self.assertEqual(generate.call_args.args[-1][1]["quality"], "card_metadata")
 
     def test_zero_coverage_cannot_be_delivered_as_a_completed_partial_answer(self) -> None:
         worker = load_worker()

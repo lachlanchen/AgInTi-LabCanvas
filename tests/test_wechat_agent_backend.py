@@ -1259,6 +1259,14 @@ class WeChatAgentBackendTests(unittest.TestCase):
             self.assertFalse(backend.aginti_durable_session_exists(session_id, workdir=root))
             (state_dir / "state.json").write_text(json.dumps({"sessionId": session_id}))
             self.assertTrue(backend.aginti_durable_session_exists(session_id, workdir=root))
+            state = {"sessionId": session_id, "goal": "exact task",
+                     "meta": {"goalContract": {"activeGoal": "exact task", "status": "paused"}}}
+            (state_dir / "state.json").write_text(json.dumps(state))
+            self.assertTrue(backend.aginti_durable_session_exists(session_id, workdir=root, expected_goal="exact task"))
+            self.assertFalse(backend.aginti_durable_session_exists(session_id, workdir=root, expected_goal="other task"))
+            state["meta"]["goalContract"]["status"] = "completed"
+            (state_dir / "state.json").write_text(json.dumps(state))
+            self.assertFalse(backend.aginti_durable_session_exists(session_id, workdir=root, expected_goal="exact task"))
             payload["commandCwd"] = str(root / "other-chat")
             pointer.write_text(json.dumps(payload))
             self.assertFalse(backend.aginti_durable_session_exists(session_id, workdir=root))
@@ -1475,6 +1483,7 @@ class WeChatAgentBackendTests(unittest.TestCase):
         with (
             mock.patch.object(backend, "resolve_command_executable", return_value="aginti"),
             mock.patch.object(backend, "run_process_group", side_effect=[failed, succeeded]) as run,
+            mock.patch.object(backend, "aginti_durable_session_exists", return_value=True),
         ):
             result = backend.run_aginti_session(
                 "exact prompt",
@@ -1496,12 +1505,49 @@ class WeChatAgentBackendTests(unittest.TestCase):
         self.assertEqual(result["provider"], "localllm")
         self.assertEqual(run.call_count, 2)
         self.assertEqual(run.call_args_list[1].args[0][1:3], ["resume", "recoverable-session"])
-        self.assertIn("Provider handoff", run.call_args_list[1].kwargs["input"])
+        self.assertEqual("Continue the current task.", run.call_args_list[1].kwargs["input"])
         self.assertNotIn("exact prompt", run.call_args_list[1].kwargs["input"])
         self.assertEqual(
             result["provider_attempts"][0]["retry_mode"],
             "resume_durable_state",
         )
+
+    def test_handoff_still_validates_host_json_and_never_replays_an_unbound_turn(self):
+        backend = load_backend()
+        failed = subprocess.CompletedProcess([], 1, '{"ok":false,"reason":"empty_model_response"}', "")
+        status_only = subprocess.CompletedProcess([], 0, '{"ok":true,"result":"CHAT: resumed"}', "")
+        prompt = "Return one strict JSON object and no prose. Summarize both readings."
+        for verified in (True, False):
+            with (mock.patch.object(backend, "resolve_command_executable", return_value="aginti"),
+                  mock.patch.object(backend, "aginti_durable_session_exists", return_value=verified),
+                  mock.patch.object(backend, "run_process_group", side_effect=[failed, status_only]) as run):
+                result = backend.run_aginti_provider_chain(
+                    prompt, chat_name="group", role="worker", model="aginti", reasoning_effort="low",
+                    sandbox="read-only", timeout_seconds=30, workdir=ROOT, previous_id="previous",
+                    new_session_id="", backend_config={"provider_chain":["deepseek","localllm"]})
+            self.assertFalse(result["ok"])
+            self.assertEqual(run.call_count, 2 if verified else 1)
+            if verified:
+                self.assertEqual(result["message_source"], "strict_json_contract_rejected")
+            else:
+                self.assertTrue(result["checkpoint_unverified"])
+
+    def test_tool_free_second_provider_gets_the_question_not_a_resume_receipt(self):
+        backend = load_backend()
+        prompt = "Return one strict JSON object and no prose. What is 7+5?"
+        failed = subprocess.CompletedProcess([], 1, '{"ok":false,"reason":"empty_model_response"}', "")
+        success = subprocess.CompletedProcess([], 0, json.dumps({"ok":True, "result":'{"message":"12"}'}), "")
+        with (mock.patch.object(backend, "resolve_command_executable", return_value="aginti"),
+              mock.patch.object(backend, "run_process_group", side_effect=[failed, success]) as run):
+            result = backend.run_aginti_provider_chain(
+                prompt, chat_name="group", role="chat-summary", model="aginti", reasoning_effort="low",
+                sandbox="read-only", timeout_seconds=30, workdir=ROOT, previous_id="prior", new_session_id="",
+                backend_config={"provider_chain":["deepseek","localllm"]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["provider_attempts"][0]["retry_mode"], "retry_text_only")
+        self.assertIn(prompt, run.call_args_list[1].kwargs["input"])
+        for option in ["--no-shell", "--no-file-tools", "--no-auxiliary-tools", "--no-mcp"]:
+            self.assertIn(option, run.call_args_list[1].args[0])
 
     def test_response_only_aginti_role_retires_context_exhausted_session(self) -> None:
         backend = load_backend()

@@ -311,6 +311,11 @@ def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def explicit_pdf_requested(items: list[dict[str, Any]]) -> bool:
     for item in items:
         text = str(item.get("text") or "")
+        if text.startswith("[WeChat file]"):
+            # The transport serializes each file card into its own ledger item.
+            # Filename and extension identify input; companion instructions
+            # have their own item, including an explicit request for a PDF.
+            continue
         # Negation can govern a list of unwanted artifacts, not just the
         # sixteen characters before PDF. Keep it within the same clause.
         clauses = re.split(
@@ -644,8 +649,7 @@ def deterministic_missing_requirements(
 
 def first_pdf_item_id(items: list[dict[str, Any]]) -> str:
     for item in items:
-        text = str(item.get("text") or "")
-        if PDF_REQUEST_RE.search(text) and not NEGATED_PDF_RE.search(text):
+        if explicit_pdf_requested([item]):
             return str(item.get("item_id") or "source")
     if items:
         return str(items[0].get("item_id") or "source")
@@ -966,9 +970,7 @@ def ground_model_missing_requirements(
         claims_pdf = bool(PDF_REQUEST_RE.search(requirement)) or (
             kind == "artifact" and ".pdf" in requirement.casefold()
         )
-        source_requests_pdf = bool(PDF_REQUEST_RE.search(source_text)) and not bool(
-            NEGATED_PDF_RE.search(source_text)
-        )
+        source_requests_pdf = explicit_pdf_requested([source])
         route = (
             task.get("route_decision")
             if isinstance(task.get("route_decision"), dict)
@@ -978,7 +980,7 @@ def ground_model_missing_requirements(
             if item_id:
                 rejected_ids.add(item_id)
             continue
-        if claims_pdf and not source_requests_pdf:
+        if claims_pdf and not source_requests_pdf and not (kind == "reply" and source_text.startswith("[WeChat file]")):
             if item_id:
                 rejected_ids.add(item_id)
             continue

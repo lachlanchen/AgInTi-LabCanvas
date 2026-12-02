@@ -652,12 +652,18 @@ def interrupted_article_cards(task: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         if any(not src.get(k) or src[k] != primary.get(k) for k in ("message_table", "message_db")):
             continue
-        if src.get("kind") != "file/link" or not src.get("server_id") or not src.get("local_id"):
-            continue
+        # A single interruption can itself be a batch. Accept only the rows
+        # named by its same-chat ledger, not adjacent conversation history.
+        ids = {(str(s["local_id"]), str(s["server_id"]))
+               for s in [src, *(update.get("message_ledger") or [])]
+               if isinstance(s, dict) and s.get("chat") == src["chat"]
+               and s.get("message_db") == src["message_db"]
+               and s.get("message_table", src["message_table"]) == src["message_table"]
+               and s.get("kind") == "file/link" and s.get("local_id") and s.get("server_id")}
         for row in update.get("context") or []:
-            if not isinstance(row, dict) or any(
-                str(row.get(k) or "") != str(src[k]) for k in ("local_id", "server_id", "message_db")
-            ):
+            if not isinstance(row, dict) or row.get("message_db") != src["message_db"]:
+                continue
+            if (str(row.get("local_id") or ""), str(row.get("server_id") or "")) not in ids:
                 continue
             content = str(row.get("content") or "")
             root = parse_xml(content)
@@ -666,7 +672,6 @@ def interrupted_article_cards(task: dict[str, Any]) -> list[dict[str, Any]]:
                 card = native_article_card(app)
                 if card:
                     found.append(card)
-            break
     return found
 
 

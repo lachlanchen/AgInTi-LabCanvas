@@ -640,6 +640,9 @@ downloader login and reuse the saved card. Restarting WeChat or switching models
 does not renew that login.
 
 Official Account shares also include short text, image albums and mixed media.
+When only the original card description is readable, a reply may explain the
+description but must not claim to have read missing pages. An incoming PDF
+is source material, not by itself a request to produce another PDF.
 Preserve native original images, per-card identity and explicit page coverage;
 do not equate missing article text with missing source evidence. The
 [typed-source recovery runbook](../../../references/wechat-image-mixed-post-and-cropped-channels-recovery-2026-11-14.md)

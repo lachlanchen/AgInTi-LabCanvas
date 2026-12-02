@@ -9502,7 +9502,7 @@ def prepared_article_reply_repair(task: dict[str, Any], policy: dict[str, Any],
 
     manifest = (task.get("preflight") or {}).get("wechat_source_recovery") or {}
     articles = {article_identity_key(a["requested_url"]): a for a in manifest.get("articles", [])
-                if isinstance(a, dict) and a.get("requested_url") and a.get("body_excerpt")}
+                if isinstance(a, dict) and a.get("requested_url") and (a.get("body_excerpt") or a.get("description"))}
     items = completion_coverage_items(task)
     evidence = []
     for item in items:
@@ -9516,9 +9516,10 @@ def prepared_article_reply_repair(task: dict[str, Any], policy: dict[str, Any],
             article = articles.get(article_identity_key(url))
             if article is None:
                 return None
+            body = article.get("body_excerpt")
             evidence.append({"item_ids": [item["item_id"]], "title": article.get("title"),
-                             "source_text": source, "quality": "visible_text_excerpt",
-                             "body": sanitize_worker_agent_text(article["body_excerpt"], max_len=1600)})
+                             "source_text": source, "quality": "visible_text_excerpt" if body else "card_metadata",
+                             "body": sanitize_worker_agent_text(body or article["description"], max_len=1600)})
     return synthesize_source_article_reply(task, policy, items, evidence) if evidence else None
 
 
@@ -10968,6 +10969,7 @@ def compact_worker_preflight_for_agent(value: Any) -> dict[str, Any]:
         if name == "wechat_source_recovery" and payload.get("articles"):
             summary["article_readings"] = [
                 {"title": sanitize_worker_agent_text(a.get("title"), max_len=180),
+                 "card_description": sanitize_worker_agent_text(a.get("description"), max_len=600),
                  "text_excerpt": sanitize_worker_agent_text(a.get("body_excerpt"), max_len=1600),
                  "source_quality": a.get("source_quality"), "vision_status": (a.get("vision") or {}).get("status")}
                 for a in payload["articles"][:3] if isinstance(a, dict)
@@ -10979,6 +10981,7 @@ def compact_worker_preflight_for_agent(value: Any) -> dict[str, Any]:
             "read_only",
             "returncode",
             "failure_stage",
+            "error_code",
             "reason",
             "error",
             "input_kind",
