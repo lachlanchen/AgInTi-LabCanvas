@@ -637,16 +637,21 @@ class WeChatAgentBackendTests(unittest.TestCase):
             "tool_activity": True,
         }
 
+        config = {
+            "agent_fallbacks": {
+                "fallback_to_aginti": True,
+                "fallback_on_timeout": True,
+                "fallback_after_readonly_tool_activity": True,
+            }
+        }
+        self.assertIsNone(backend.next_backend_attempt(attempt, result, backend_config=config))
+        attempt["sandbox"] = "read-only"
+        self.assertIsNone(backend.next_backend_attempt(attempt, result, backend_config=config))
+        result["tool_activity_read_only"] = True
         next_attempt = backend.next_backend_attempt(
             attempt,
             result,
-            backend_config={
-                "agent_fallbacks": {
-                    "fallback_to_aginti": True,
-                    "fallback_on_timeout": True,
-                    "fallback_after_readonly_tool_activity": True,
-                }
-            },
+            backend_config=config,
         )
 
         self.assertIsNotNone(next_attempt)

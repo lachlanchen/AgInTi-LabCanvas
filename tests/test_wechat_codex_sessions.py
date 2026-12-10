@@ -851,8 +851,10 @@ class WeChatCodexSessionTests(unittest.TestCase):
                 )
 
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
-        killpg.assert_called_once_with(1234, sessions.signal.SIGTERM)
-        proc.wait.assert_called_once()
+        self.assertEqual(killpg.call_args_list, [
+            mock.call(1234, sessions.signal.SIGTERM),
+            mock.call(1234, sessions.signal.SIGKILL),
+        ])
 
     def test_process_group_parent_interruption_terminates_agent_descendants(self) -> None:
         sessions = load_sessions()
@@ -874,8 +876,10 @@ class WeChatCodexSessionTests(unittest.TestCase):
                     env={},
                 )
 
-        killpg.assert_called_once_with(4321, sessions.signal.SIGTERM)
-        proc.wait.assert_called_once()
+        self.assertEqual(killpg.call_args_list, [
+            mock.call(4321, sessions.signal.SIGTERM),
+            mock.call(4321, sessions.signal.SIGKILL),
+        ])
 
     def test_route_session_does_not_enable_web_search_by_default(self) -> None:
         sessions = load_sessions()

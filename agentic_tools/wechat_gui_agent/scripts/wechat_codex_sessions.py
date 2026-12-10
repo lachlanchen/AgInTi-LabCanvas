@@ -706,7 +706,15 @@ def run_process_group(
         stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         terminate_process_group(proc)
-        stdout, stderr = proc.communicate()
+        try:
+            stdout, stderr = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired as drain:
+            # A detached descendant may still hold inherited pipes. Never let
+            # draining those pipes hang the monitor or postpone fallback forever.
+            stdout, stderr = drain.output or exc.output, drain.stderr or exc.stderr
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
         raise subprocess.TimeoutExpired(
             command,
             timeout,
@@ -715,6 +723,9 @@ def run_process_group(
         ) from exc
     except BaseException:
         terminate_process_group(proc)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
         raise
     finally:
         for parent_signal, previous in previous_handlers.items():
@@ -724,19 +735,17 @@ def run_process_group(
 
 def terminate_process_group(proc: subprocess.Popen[str], *, grace_seconds: float = 2.0) -> None:
     """Terminate a wrapper and all native agent descendants without orphans."""
-    if proc.poll() is not None:
-        return
-    try:
-        process_group = os.getpgid(proc.pid)
-    except ProcessLookupError:
-        return
+    # start_new_session=True fixes the owned group at the original child PID.
+    # The wrapper may already have exited while a grandchild holds its pipes;
+    # looking up the dead leader, or returning after wait(), misses that child.
+    process_group = proc.pid
     try:
         os.killpg(process_group, signal.SIGTERM)
     except ProcessLookupError:
+        proc.wait(timeout=grace_seconds)
         return
     try:
         proc.wait(timeout=grace_seconds)
-        return
     except subprocess.TimeoutExpired:
         pass
     try:

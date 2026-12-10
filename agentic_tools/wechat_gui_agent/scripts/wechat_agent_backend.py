@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
+import time
 import uuid
 from typing import Any
 
@@ -646,10 +649,11 @@ def next_backend_attempt(
         return None
     # A backend switch after a tool started can repeat an unknown side effect.
     # Keep the exact task resumable instead of replaying it on another model.
-    if result.get("tool_activity") and not fallback_after_readonly_tool_activity_enabled(
-        backend_config
-    ):
-        return None
+    if result.get("tool_activity"):
+        if not (fallback_after_readonly_tool_activity_enabled(backend_config)
+                and attempt.get("sandbox") == "read-only"
+                and result.get("tool_activity_read_only") is True):
+            return None
     backend = normalize_backend(str(attempt.get("backend") or "codex"))
     if backend == "codex" and failure_kind == "model_unavailable":
         preferred_fallback = str(attempt.get("fallback_model") or fallback_model(backend_config))
@@ -808,18 +812,10 @@ def classify_backend_failure(result: dict[str, Any]) -> str:
         return "empty"
     if result.get("ok"):
         return ""
-    if int(result.get("returncode") or 0) == 124:
-        return "timeout"
     text = " ".join(
         str(result.get(key) or "")
         for key in ("message", "stderr_tail", "stdout_tail", "error", "reason")
     ).casefold()
-    if any(marker in text for marker in QUOTA_FAILURE_MARKERS):
-        return "quota"
-    if "requires node.js" in text or "err_unsupported_node_version" in text:
-        return "unavailable"
-    if codex_account_model_rejected(result) or any(marker in text for marker in MODEL_FAILURE_MARKERS):
-        return "model_unavailable"
     if any(
         marker in text
         for marker in (
@@ -827,9 +823,22 @@ def classify_backend_failure(result: dict[str, Any]) -> str:
             "permission required",
             "requires approval",
             "allow destructive actions",
+            "permission denied",
+            "approval_required",
+            "sandbox_denied",
+            "sandbox_violation",
+            "policy_denied",
         )
     ):
         return "permission_required"
+    if int(result.get("returncode") or 0) == 124:
+        return "timeout"
+    if "requires node.js" in text or "err_unsupported_node_version" in text:
+        return "unavailable"
+    if codex_account_model_rejected(result) or any(marker in text for marker in MODEL_FAILURE_MARKERS):
+        return "model_unavailable"
+    if any(marker in text for marker in QUOTA_FAILURE_MARKERS):
+        return "quota"
     if "model_did_not_execute" in text:
         return "model_did_not_execute"
     if int(result.get("returncode") or 0) == 127 or any(marker in text for marker in UNAVAILABLE_FAILURE_MARKERS):
@@ -903,6 +912,9 @@ def summarize_attempt(attempt: dict[str, Any], result: dict[str, Any]) -> dict[s
         "returncode": result.get("returncode"),
         "execution_started": bool(result.get("execution_started")),
         "tool_activity": bool(result.get("tool_activity")),
+        "execution_evidence_known": all(key in result for key in ("execution_started", "tool_activity")),
+        "reason": str(result.get("reason") or ""),
+        "provider_budget_exhausted": bool(result.get("provider_budget_exhausted")),
         "stderr_tail": str(result.get("stderr_tail") or "")[-500:],
     }
 
@@ -992,10 +1004,12 @@ def run_aginti_session(
     execution_lock_path.parent.mkdir(parents=True, exist_ok=True)
     with execution_lock_path.open("w", encoding="utf-8") as execution_lock:
         with exclusive_lock(execution_lock):
+            deadline = time.monotonic() + max(1, timeout_seconds)
             previous_id = read_aginti_session_id(key) if reuse else ""
             context_session_rotated = False
             if (
-                previous_id
+                previous_id and is_response_only_agent_role(role)
+                and not backend_config.get("allow_mcp")
                 and aginti_session_context_oversized(previous_id, backend_config)
             ):
                 clear_aginti_session_id(key, expected_session_id=previous_id)
@@ -1014,6 +1028,7 @@ def run_aginti_session(
                 backend_config=backend_config,
                 previous_id=previous_id,
                 new_session_id=new_session_id,
+                deadline=deadline,
             )
             recovery_reason = ""
             if previous_id and aginti_missing_session_result(result):
@@ -1023,7 +1038,17 @@ def run_aginti_session(
                 and aginti_context_exhausted_result(result)
             ):
                 recovery_reason = "context_exhausted"
-            if recovery_reason and not result.get("checkpoint_unverified") and not result.get("checkpoint_resume_attempted"):
+            if (recovery_reason and not result.get("checkpoint_unverified")
+                    and not result.get("checkpoint_resume_attempted")
+                    and not result.get("execution_started") and not result.get("tool_activity")
+                    and classify_backend_failure(result) != "permission_required"
+                    and remaining_aginti_budget(deadline) > 0):
+                prior_failure = {
+                    "thread_id": str(result.get("thread_id") or previous_id),
+                    "reason": str(result.get("reason") or recovery_reason),
+                    "returncode": result.get("returncode"),
+                    "provider_attempts": result.get("provider_attempts", []),
+                }
                 clear_aginti_session_id(key, expected_session_id=previous_id)
                 new_session_id = f"web-agent-labcanvas-{uuid.uuid4()}" if reuse else ""
                 result = run_aginti_provider_chain(
@@ -1038,8 +1063,10 @@ def run_aginti_session(
                     backend_config=backend_config,
                     previous_id="",
                     new_session_id=new_session_id,
+                    deadline=deadline,
                 )
                 result["fallback_started"] = True
+                result["session_recovery_failure"] = prior_failure
                 if recovery_reason == "missing_session":
                     result["stale_session_recovered"] = True
                 else:
@@ -1077,7 +1104,10 @@ def run_aginti_provider_chain(
     backend_config: dict[str, Any],
     previous_id: str,
     new_session_id: str,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    if deadline is None:
+        deadline = time.monotonic() + max(1, timeout_seconds)
     provider_attempts: list[dict[str, Any]] = []
     providers = aginti_provider_chain(backend_config)
     result: dict[str, Any] = {
@@ -1095,6 +1125,12 @@ def run_aginti_provider_chain(
     next_provider_prompt = prompt
     resume_checkpoint = False
     for index, provider in enumerate(providers):
+        remaining = remaining_aginti_budget(deadline)
+        if remaining <= 0:
+            result["provider_budget_exhausted"] = True
+            return result
+        started_at = time.monotonic()
+        attempt_budget = remaining
         continue_existing = bool(previous_id or index > 0)
         result = run_aginti_provider_once(
             next_provider_prompt,
@@ -1103,7 +1139,7 @@ def run_aginti_provider_chain(
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=remaining,
             workdir=workdir,
             backend_config=backend_config,
             provider=provider,
@@ -1111,7 +1147,19 @@ def run_aginti_provider_chain(
             new_session_id="" if continue_existing else chain_session_id,
             resume_checkpoint=resume_checkpoint,
         )
-        if index > 0 and not previous_id and not resume_checkpoint and aginti_missing_session_result(result):
+        if (index > 0 and not previous_id and not resume_checkpoint
+                and not result.get("execution_started") and not result.get("tool_activity")
+                and classify_backend_failure(result) != "permission_required"
+                and aginti_missing_session_result(result)):
+            missing_session_attempt = {
+                "returncode": result.get("returncode"),
+                "reason": str(result.get("reason") or result.get("message_source") or "missing_session"),
+            }
+            remaining = remaining_aginti_budget(deadline)
+            if remaining <= 0:
+                result["provider_budget_exhausted"] = True
+                result["provider_attempts"] = provider_attempts
+                return result
             result = run_aginti_provider_once(
                 prompt,
                 chat_name=chat_name,
@@ -1119,7 +1167,7 @@ def run_aginti_provider_chain(
                 model=model,
                 reasoning_effort=reasoning_effort,
                 sandbox=sandbox,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=remaining,
                 workdir=workdir,
                 backend_config=backend_config,
                 provider=provider,
@@ -1127,8 +1175,16 @@ def run_aginti_provider_chain(
                 new_session_id=chain_session_id,
             )
             result["missing_fallback_session_recovered"] = True
+            result["missing_session_attempt"] = missing_session_attempt
         chain_session_id = str(result.get("thread_id") or chain_session_id)
         retry_mode = aginti_provider_retry_mode(result)
+        if retry_mode == "replay_current_request" and not is_response_only_agent_role(role):
+            # A provider error can occur after an earlier tool step in the same
+            # turn. Prefer the bound checkpoint whenever a saved session exists;
+            # never label its error text alone proof of zero execution.
+            if aginti_durable_session_exists(chain_session_id,
+                    workdir=aginti_workdir_from_config(backend_config, workdir)):
+                retry_mode = "resume_durable_state"
         if (retry_mode == "resume_durable_state" and is_response_only_agent_role(role)
                 and backend_config.get("machine_mode", True) and not backend_config.get("allow_mcp")):
             # This machine profile disables shell, files, auxiliary tools and MCP.
@@ -1143,6 +1199,12 @@ def run_aginti_provider_chain(
                 "retry_safe": bool(retry_mode),
                 "retry_mode": retry_mode,
                 "continued_same_session": continue_existing,
+                "timeout_seconds": attempt_budget,
+                "elapsed_seconds": round(time.monotonic() - started_at, 3),
+                "reason": str(result.get("reason") or ""),
+                "execution_started": bool(result.get("execution_started")),
+                "tool_activity": bool(result.get("tool_activity")),
+                "execution_evidence_known": all(key in result for key in ("execution_started", "tool_activity")),
             }
         )
         result["resumed"] = bool(previous_id)
@@ -1170,6 +1232,31 @@ def run_aginti_provider_chain(
             next_provider_prompt = prompt
         else:
             next_provider_prompt = aginti_provider_pre_inference_prompt(prompt)
+    return result
+
+
+def remaining_aginti_budget(deadline: float) -> int:
+    """All providers and context recovery share one monotonic turn budget."""
+    return max(0, math.ceil(deadline - time.monotonic()))
+
+
+def subprocess_text(value: Any) -> str:
+    """TimeoutExpired may carry bytes even for a text-mode subprocess."""
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value or "")
+
+
+def aginti_machine_metadata(stdout: str) -> dict[str, Any]:
+    """Retain structured failure/progress evidence, without assuming absent flags are false."""
+    try:
+        payload = json.loads(ANSI_ESCAPE_RE.sub("", stdout).strip())
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, Any] = {"reason": str(payload.get("reason") or "")[:500]}
+    for key in ("execution_started", "tool_activity"):
+        if isinstance(payload.get(key), bool):
+            result[key] = payload[key]
     return result
 
 
@@ -1263,14 +1350,21 @@ def run_aginti_provider_once(
             timeout=timeout_seconds,
             env=aginti_subprocess_env(resolved_executable),
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        partial_stdout = subprocess_text(exc.output)
+        partial_stderr = subprocess_text(exc.stderr)
+        raw_stdout = exc.output if isinstance(exc.output, bytes) else partial_stdout.encode("utf-8")
         return {
+            **aginti_machine_metadata(partial_stdout),
             "ok": False,
-            "message": "AgInTi failed: timed out before completing the turn.",
+            "message": "",
             "thread_id": session_id or new_session_id,
             "returncode": 124,
-            "stderr_tail": "timeout",
+            "stderr_tail": (partial_stderr + "\nagent turn timeout").strip()[-2000:],
             "stdout_tail": "",
+            "partial_stdout_bytes": len(raw_stdout),
+            "partial_stdout_sha256": hashlib.sha256(raw_stdout).hexdigest(),
+            "partial_stdout_representation": "bytes" if isinstance(exc.output, bytes) else "utf8_text",
             "resumed": bool(session_id),
             "fallback_started": False,
             "backend": "aginti",
@@ -1313,6 +1407,7 @@ def run_aginti_provider_once(
         failure_detail = failure_detail or message_source or "AgInTi returned no valid chat result."
     machine_session_id = aginti_machine_session_id(stdout)
     return {
+        **aginti_machine_metadata(stdout),
         "ok": ok,
         "message": message,
         "thread_id": machine_session_id or session_id or new_session_id,
@@ -1420,9 +1515,13 @@ def aginti_provider_retry_mode(result: dict[str, Any]) -> str:
     # Invalid machine JSON here means the CLI never reached the agent.
     if "requires node.js" in text or "err_unsupported_node_version" in text:
         return ""
+    if classify_backend_failure(result) == "permission_required":
+        return ""
     if returncode == 124 or "timeout" in text or "timed out" in text:
         return "resume_durable_state" if result.get("thread_id") else ""
     if any(marker in text for marker in AGINTI_PROVIDER_PREFLIGHT_FAILURE_MARKERS):
+        if result.get("execution_started") or result.get("tool_activity"):
+            return "resume_durable_state" if result.get("thread_id") else ""
         return "replay_current_request"
     if any(
         reason in text
@@ -2321,11 +2420,36 @@ def aginti_durable_session_exists(session_id: str, *, workdir: Path, expected_go
             return False
         if expected_goal is None:
             return True
-        contract = (state.get("meta") or {}).get("goalContract") or {}
+        meta = state.get("meta") or {}
+        if not isinstance(meta, dict):
+            return False
+        contract = meta.get("goalContract") or {}
+        if not isinstance(contract, dict):
+            return False
+        messages = state.get("messages", [])
+        if not isinstance(messages, list):
+            return False
+        pending_tools: set[str] = set()
+        for message in messages:
+            if not isinstance(message, dict):
+                return False
+            calls = message.get("tool_calls") or []
+            if not isinstance(calls, list):
+                return False
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+                    return False
+                pending_tools.add(call["id"])
+            if message.get("role") == "tool":
+                call_id = message.get("tool_call_id")
+                if not isinstance(call_id, str) or not call_id:
+                    return False
+                pending_tools.discard(call_id)
         return (
             bool(expected_goal.strip()) and str(state.get("goal") or "").strip() == expected_goal.strip()
             and contract.get("status") not in {"completed", "cancelled", "canceled"}
             and str(contract.get("activeGoal") or expected_goal).strip() == expected_goal.strip()
+            and not pending_tools
         )
     except (OSError, ValueError):
         return False

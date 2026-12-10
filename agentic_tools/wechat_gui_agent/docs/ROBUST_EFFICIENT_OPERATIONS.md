@@ -1280,10 +1280,10 @@ evidence for local artifacts, not chat-facing content.
   the default, so repeated requests in one chat resume the same route thread.
   Keyword and attachment checks remain auxiliary fallback and safety gates, not
   the primary capability map.
-- The repository model policy selects AgInTi as the automatic primary backend.
-  AgInTi uses DeepSeek first and LocalLLM only as its final same-session
-  capability fallback. Codex remains available through explicit selection and
-  specialist policy routes. Every backend must use the same route, message
+- The repository model policy selects the production primary backend (currently
+  Codex). AgInTi is the configured fallback, using DeepSeek first and LocalLLM
+  as its final same-session capability fallback. Explicit choices remain
+  authoritative. Every backend must use the same route, message
   ledger, worker queue, media, completion-audit, and artifact-delivery
   contracts. Do not bypass or shrink source scope because the backend changed.
 - Backend fallback is centralized in
@@ -1345,6 +1345,22 @@ evidence for local artifacts, not chat-facing content.
   timeout, terminate and reap the entire group, including native CLI children;
   killing only a Node/Python wrapper can leave an inherited output pipe open
   and prevent the worker from reaching its fallback policy.
+- Address that owned group even when its wrapper has already exited. Escalate
+  surviving group members and bound final pipe draining; never wait forever on
+  inherited stdout/stderr. Retain actual partial timeout evidence privately,
+  without promoting a partial success envelope to a successful process exit.
+- AgInTi providers, missing-session recovery and context recovery share one
+  monotonic turn budget. Allocate only the remainder to subsequent calls;
+  record `provider_budget_exhausted` without replacing a prior actual refusal.
+  Permission/sandbox/approval failures outrank incidental quota or timeout text
+  and do not permit a provider switch.
+- Tool-capable worker recovery must preserve the exact current goal and require
+  a checkpoint with no unfinished tool calls. Do not proactively rotate away
+  worker tool history. A provider error in an existing worker session must not
+  be called proof of zero execution. Cross-backend read-only replay requires
+  the explicit opt-in, a read-only sandbox and positive read-only tool evidence.
+  See [fallback reliability](../../../references/labcanvas-fallback-reliability-2026-12-10.md)
+  for the regression matrix and operational limits.
 - Do not confuse agent-turn timeout fallback with long browser or generation
   monitoring. Xiaoyunque, LazyEdit, AutoPublish, CAD, PCB, and file-download
   jobs should persist queue/probe state, status, and artifacts, then continue or

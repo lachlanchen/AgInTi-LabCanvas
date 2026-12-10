@@ -861,6 +861,12 @@ health independently of whether an explanatory reply was delivered.
 
 ## Fallback Worker Recovery
 
+For bounded provider budgets, child-process cleanup and exact-checkpoint
+continuation, see [fallback reliability](../../../references/labcanvas-fallback-reliability-2026-12-10.md).
+Keep permission refusals terminal for automatic fallback. A saved matching goal
+with an unfinished tool call is not a safe checkpoint, and a partial timeout
+envelope is not a successful native return.
+
 For a caught-up monitor whose worker repeatedly times out, follow
 [worker deadlines and coverage recovery](../../../references/wechat-fallback-worker-timeout-and-coverage-recovery-2026-11-03.md).
 Preserve the worker policy budget across backend fallback and inspect unresolved

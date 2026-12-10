@@ -32,6 +32,13 @@ For consecutive Official Account shares, source preparation includes the exact
 article rows from every ledger item in each same-chat interruption, including
 batched follow-ups. Nearby history is excluded.
 
+Backend fallback preserves this same claim and routine; it is not a new task.
+AgInTi providers and context recovery share their original turn budget. A worker
+may continue only the exact-goal checkpoint with all earlier tool calls durably
+resolved; permission refusals and pending effects stop automatic handoff.
+Do not rotate away a tool-capable worker's history or replay its whole request
+after a provider error. See [fallback reliability](../../../references/labcanvas-fallback-reliability-2026-12-10.md).
+
 Quoted messages keep their own sender, server ID, and embedded source payload.
 An explicit quote must never be replaced by the newest same-chat artifact.
 Keep consecutive quotes distinct in the message ledger, even when the agent
