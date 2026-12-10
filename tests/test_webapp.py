@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import socket
 import tempfile
 import threading
 import unittest
@@ -26,6 +27,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WebAppTests(unittest.TestCase):
+    def test_restart_reuses_port_after_closed_connection(self):
+        with create_server("127.0.0.1", 0) as first:
+            host, port = first.server_address
+            with socket.create_connection((host, port), timeout=2) as client:
+                connection, _ = first.socket.accept()
+                connection.close()
+                self.assertEqual(client.recv(1), b"")
+        with create_server(host, port) as restarted:
+            self.assertEqual(restarted.server_port, port)
+            with create_server(host, port) as other:
+                self.assertNotEqual(other.server_port, port)
+
     def test_chat_update_mutates_scene(self):
         spec = default_scene_spec()
         result = chat_update(spec, 'Make it a V-SPICE experiment setup and vivid')

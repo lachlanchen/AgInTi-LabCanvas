@@ -3,13 +3,13 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 from http import HTTPStatus
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import os
 import re
 import secrets
-import socket
 import threading
 from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
@@ -55,22 +55,13 @@ def run_web_app(host: str = "127.0.0.1", port: int = 8787, *, open_browser: bool
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
-    if port == 0:
-        bind_port = 0
-    else:
-        bind_port = first_available_port(host, port)
-    return ThreadingHTTPServer((host, bind_port), LabCanvasHandler)
-
-
-def first_available_port(host: str, start: int) -> int:
-    for port in range(start, start + 50):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind((host, port))
-            except OSError:
-                continue
-            return port
-    raise OSError(f"No free port found from {start} to {start + 49}")
+    for candidate in range(port, min(port + (50 if port else 1), 65536)):
+        try:
+            return ThreadingHTTPServer((host, candidate), LabCanvasHandler)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+    raise OSError(errno.EADDRINUSE, f"No available Studio port starting at {port}")
 
 
 class LabCanvasHandler(BaseHTTPRequestHandler):
