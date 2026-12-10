@@ -77,3 +77,25 @@ classification, worker timeout selection, exact-current-request handoff,
 internal-output rejection, retained-source coverage and exhausted-task guards.
 No model defaults, account configuration, transport profiles or runtime services
 are changed by this patch.
+
+## Quota recovery and resumed fallback
+
+When a chat omits a fallback setting, its adapter inherits the primary
+backend's fallback from the model policy. An explicit disable still wins.
+A confirmed zero-to-positive change in the regular subscription allowance
+clears the old quota cooldown at the next successful probe. A credit balance
+or a stale quota reading alone does not clear it. Each new turn starts with
+the primary; a previous fallback is not a permanent switch.
+
+After AgInTi exhausts its steps, only a verified checkpoint for the same
+request may continue. Do not replay the original prompt as a new job.
+For Studio installations behind a launcher, an empty-stdin machine-protocol
+probe selects the resumable interface without inference. A legacy CLI that
+does not return the expected structured rejection keeps its old adapter.
+
+Run `python3 -B scripts/evaluate_aginti_fallback.py --live` to verify the
+installed DeepSeek route in isolated workspaces: grouped chat with a quote,
+a compiled daily PDF, a worker artifact revision, and a Studio conversation
+continued after a simulated Codex quota rejection. This is metered on
+DeepSeek, but does not send to any group. Source retrieval, scheduled
+delivery and live chat delivery require their own receipts.

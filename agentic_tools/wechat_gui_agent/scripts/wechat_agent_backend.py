@@ -693,7 +693,7 @@ def next_backend_attempt(
         }
     if backend != "aginti" and failure_kind == "timeout" and not fallback_on_timeout_enabled(backend_config):
         return None
-    if backend != "aginti" and fallback_to_aginti_enabled(backend_config):
+    if backend != "aginti" and fallback_to_aginti_enabled(backend_config, primary_backend=backend):
         aginti_config = backend_specific_config(backend_config, "aginti", primary_backend=backend)
         return {
             **attempt,
@@ -717,7 +717,7 @@ def backend_fallbacks_enabled(config: dict[str, Any]) -> bool:
     return bool(fallback_config.get("enabled", True))
 
 
-def fallback_to_aginti_enabled(config: dict[str, Any]) -> bool:
+def fallback_to_aginti_enabled(config: dict[str, Any], *, primary_backend: str = "codex") -> bool:
     forced_off = str(os.environ.get("WECHAT_AGENT_FORCE_DISABLE_AGINTI") or "").strip()
     if forced_off.casefold() in {"1", "true", "yes", "on"}:
         return False
@@ -728,7 +728,9 @@ def fallback_to_aginti_enabled(config: dict[str, Any]) -> bool:
     for key in ("aginti_enabled", "fallback_to_aginti"):
         if key in fallback_config:
             return bool(fallback_config[key])
-    return False
+    from agenticapp.backends import load_model_policy
+
+    return load_model_policy().get(primary_backend, {}).get("fallback_backend") == "aginti"
 
 
 def fallback_on_timeout_enabled(config: dict[str, Any]) -> bool:
@@ -841,6 +843,8 @@ def classify_backend_failure(result: dict[str, Any]) -> str:
         return "quota"
     if "model_did_not_execute" in text:
         return "model_did_not_execute"
+    if result.get("reason") == "max_steps_reached":
+        return "max_steps_reached"
     if int(result.get("returncode") or 0) == 127 or any(marker in text for marker in UNAVAILABLE_FAILURE_MARKERS):
         return "unavailable"
     if (
@@ -1517,6 +1521,10 @@ def aginti_provider_retry_mode(result: dict[str, Any]) -> str:
         return ""
     if classify_backend_failure(result) == "permission_required":
         return ""
+    if result.get("reason") == "max_steps_reached":
+        # An exhausted turn may already have written files or invoked services.
+        # Only the same verified checkpoint may continue with another provider.
+        return "resume_durable_state" if result.get("thread_id") else ""
     if returncode == 124 or "timeout" in text or "timed out" in text:
         return "resume_durable_state" if result.get("thread_id") else ""
     if any(marker in text for marker in AGINTI_PROVIDER_PREFLIGHT_FAILURE_MARKERS):

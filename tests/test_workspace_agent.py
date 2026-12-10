@@ -1,4 +1,5 @@
 import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
@@ -12,6 +13,7 @@ from agenticapp.workspace_agent import (
     _aginti_provider_chain,
     _parse_aginti_machine_result,
     AgentTaskStore,
+    aginti_supports_stdin_run,
     build_agent_prompt,
     cancel_agent_task,
     capability_catalog,
@@ -48,6 +50,20 @@ class WorkspaceAgentTests(unittest.TestCase):
         for mocked in patches:
             mocked.start()
             self.addCleanup(mocked.stop)
+
+    def test_packaged_aginti_uses_machine_protocol_without_a_model_turn(self):
+        for code, response, supported in (
+            (2, '{"ok":false,"reason":"empty_prompt"}', True),
+            (0, '{"ok":false,"reason":"empty_prompt"}', False),
+            (2, 'unknown option', False),
+        ):
+            with self.subTest(response=response, code=code), tempfile.TemporaryDirectory() as directory:
+                launcher = str(Path(directory) / "aginti")
+                with patch("agenticapp.workspace_agent.subprocess.run", return_value=
+                           subprocess.CompletedProcess([], code, response, "")) as probe:
+                    self.assertEqual(aginti_supports_stdin_run(launcher), supported)
+                self.assertEqual(probe.call_args.kwargs["input"], "")
+                self.assertIn("mock", probe.call_args.args[0])
 
     def test_no_verified_account_never_invokes_default_codex(self):
         with tempfile.TemporaryDirectory() as directory, \

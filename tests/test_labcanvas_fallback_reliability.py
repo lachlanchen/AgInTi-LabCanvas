@@ -18,6 +18,48 @@ from tests.test_wechat_codex_sessions import load_sessions
 
 
 class FallbackReliabilityTests(unittest.TestCase):
+    def test_policy_fallback_for_one_turn_does_not_pin_the_next_turn(self):
+        backend = load_backend()
+        calls = []
+        def run(prompt, *, attempt, **kwargs):
+            calls.append((attempt["backend"], prompt))
+            if len(calls) == 1:
+                return {"ok": False, "returncode": 1, "reason": "insufficient_quota"}
+            return {"ok": True, "message": "answered"}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), (
+            mock.patch.object(backend, "run_single_backend_attempt", side_effect=run)
+        ), mock.patch.object(backend, "enqueue_codex_shadow_review"):
+            args = dict(backend="codex", chat_name="isolated", role="fast", model="test",
+                        reasoning_effort="low", sandbox="read-only", timeout_seconds=5,
+                        workdir=Path(tmp), backend_config={"fallbacks": {"purchased_credit_retry": False}})
+            for prompt in ("first", "second"):
+                self.assertTrue(backend.run_agent_session(prompt, **args)["ok"])
+            self.assertFalse(backend.fallback_to_aginti_enabled({"fallbacks": {"aginti_enabled": False}}))
+            self.assertFalse(backend.fallback_to_aginti_enabled({}, primary_backend="claude"))
+        self.assertEqual(calls, [("codex", "first"), ("aginti", "first"), ("codex", "second")])
+
+    def test_step_limit_never_replays_worker_request_on_another_provider(self):
+        backend = load_backend()
+        stopped = {"ok": False, "reason": "max_steps_reached", "returncode": 1,
+                   "tool_activity": True, "thread_id": "test-session"}
+        self.assertEqual(backend.classify_backend_failure(stopped), "max_steps_reached")
+        for verified in (True, False):
+            with self.subTest(verified=verified), mock.patch.object(
+                backend, "aginti_durable_session_exists", return_value=verified
+            ) as checkpoint, mock.patch.object(backend, "run_aginti_provider_once", side_effect=[
+                stopped.copy(), {"ok": True, "message": "done"}
+            ]) as run:
+                result = self.chain(backend)
+                self.assertIn("exact current request", checkpoint.call_args.kwargs["expected_goal"])
+                self.assertEqual(bool(result.get("ok")), verified)
+                self.assertEqual(run.call_count, 2 if verified else 1)
+                if verified:
+                    self.assertTrue(run.call_args.kwargs["resume_checkpoint"])
+                    self.assertEqual(run.call_args.kwargs["session_id"], "test-session")
+                else:
+                    self.assertTrue(result["checkpoint_unverified"])
+
     def chain(self, backend, **overrides):
         workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
         args = dict(

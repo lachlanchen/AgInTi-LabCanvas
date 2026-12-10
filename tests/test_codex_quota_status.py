@@ -34,6 +34,29 @@ def load_module():
 
 
 class CodexQuotaStatusTests(unittest.TestCase):
+    def test_pool_refresh_releases_only_confirmed_subscription_recovery(self) -> None:
+        module = load_module()
+        for before, used, reason, released in (
+            (0, 1, "runtime_quota_rejection", True),
+            (0, 100, "runtime_quota_rejection", False),
+            (99, 1, "runtime_quota_rejection", False),
+            (0, 1, "runtime_rejection", False),
+        ):
+            with self.subTest(before=before, used=used, reason=reason), tempfile.TemporaryDirectory() as tmp:
+                until = time.time() + 600
+                path = Path(tmp) / "pool.json"
+                path.write_text(json.dumps({"accounts": {"lab": {
+                    "ok": True, "remaining_percent": before, "runtime_unavailable_reason": reason,
+                    "runtime_unavailable_until": until, "reserve_runtime_unavailable_until": until,
+                }}}))
+                with mock.patch.object(module, "agentshell_codex_command", return_value=["agent-codex"]):
+                    s = module.probe_account_pool(cache_path=path, accounts=["lab"],
+                        reader=lambda **kw: self.sample_response(codex_used=used, has_credits=True,
+                                                                 credit_balance="500"))["accounts"]["lab"]
+                self.assertEqual(s.get("codex_available"), released)
+                self.assertEqual("runtime_unavailable_until" not in s, released)
+                self.assertEqual(s["reserve_runtime_unavailable_until"], until)
+
     def test_quota_refresh_preserves_only_live_model_rejections(self) -> None:
         module = load_module()
         now = time.time()

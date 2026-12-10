@@ -433,7 +433,16 @@ def probe_account_pool(
             if isinstance(until, (int, float)) and until > now_epoch()
         }
         runtime_unavailable_until = float(previous_status.get("runtime_unavailable_until") or 0)
-        if runtime_unavailable_until > now_epoch():
+        # A fresh transition from exhausted to positive subscription allowance
+        # supersedes the local quota cooldown. Credits alone are not recovery.
+        regular_recovered = (
+            previous_status.get("runtime_unavailable_reason") == "runtime_quota_rejection"
+            and previous_status.get("ok") is True
+            and previous_status.get("remaining_percent") == 0
+            and status.get("ok") is True
+            and float(status.get("remaining_percent") or 0) > 0
+        )
+        if runtime_unavailable_until > now_epoch() and not regular_recovered:
             status["codex_available"] = False
             status["runtime_unavailable_reason"] = str(
                 previous_status.get("runtime_unavailable_reason") or "runtime_rejection"

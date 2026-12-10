@@ -1919,7 +1919,19 @@ def aginti_supports_stdin_run(executable: str) -> bool:
                 return True
         except OSError:
             continue
-    return False
+    # A packaged launcher may have no adjacent source. Empty stdin is rejected
+    # by the machine protocol before session creation or model invocation.
+    try:
+        probe = subprocess.run(
+            [str(path), "run", "--stdin", "--json", "--no-auto-update",
+             "--no-wrappers", "--provider", "mock"],
+            input="", capture_output=True, text=True, timeout=5, check=False,
+        )
+        data = json.loads(probe.stdout)
+        return (probe.returncode == 2 and isinstance(data, dict)
+                and data.get("ok") is False and data.get("reason") == "empty_prompt")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
 
 
 def _write_legacy_aginti_prompt(prompt: str, *, task_dir: Path, root: Path) -> Path:
