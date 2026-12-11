@@ -25,6 +25,38 @@ def load_wechat_gui_send():
 
 
 class WeChatGuiSendTests(unittest.TestCase):
+    def test_pinned_dialog_recovery_moves_only_primary_wechat_and_checks_result(self):
+        m = load_wechat_gui_send()
+        main = m.Window("16", 489, 193, 1020, 739)
+        blocked = m.Window("0x21", 268, 328, 500, 200)
+        clear = m.clear_position(main, [blocked], 1920, 1080)
+        self.assertEqual(clear, m.Window("16", 784, 193, 1020, 739))
+        listing = "0x10 0 489 193 1020 739 wechat.wechat host Weixin\n0x21 0 268 328 500 200 editor.Editor host Update"
+        def command(args, **kwargs):
+            output = {("wmctrl", "-lxG"): listing, ("xdotool", "getdisplaygeometry"): "1920 1080",
+                      ("xprop", "-id", "0x21", "_NET_WM_STATE"): "_NET_WM_STATE_ABOVE"}
+            return subprocess.CompletedProcess(args, 0, output.get(tuple(args), ""), "")
+
+        with mock.patch.object(m.shutil, "which", return_value="/bin/wmctrl"), \
+             mock.patch.object(m, "run", side_effect=command) as run, \
+             mock.patch.object(m, "find_wechat_window", return_value=clear) as observed, \
+             mock.patch.object(m.time, "sleep"):
+            self.assertEqual(m.unobstructed_wechat_window({"DISPLAY": ":97"}, main), clear)
+            moves = [c.args[0] for c in run.call_args_list if "-ir" in c.args[0]]
+            self.assertEqual(moves, [["wmctrl", "-ir", "0x10", "-e", "0,784,193,-1,-1"]])
+            observed.return_value = main
+            with self.assertRaisesRegex(RuntimeError, "WECHAT_SEND_BUSY"):
+                m.unobstructed_wechat_window({"DISPLAY": ":97"}, main)
+            run.reset_mock()
+            self.assertIs(m.unobstructed_wechat_window({"DISPLAY": ":0"}, main), main)
+            run.assert_not_called()
+
+    def test_clear_position_preserves_clear_window_and_refuses_full_obstruction(self):
+        m = load_wechat_gui_send()
+        main = m.Window("16", 800, 100, 1000, 700)
+        self.assertIs(m.clear_position(main, [m.Window("2", 1, 1, 300, 300)], 1920, 1080), main)
+        self.assertIsNone(m.clear_position(main, [m.Window("3", 0, 0, 1920, 1080)], 1920, 1080))
+
     def test_focus_synchronizes_x_focus_before_raise(self):
         module = load_wechat_gui_send()
         commands: list[list[str]] = []

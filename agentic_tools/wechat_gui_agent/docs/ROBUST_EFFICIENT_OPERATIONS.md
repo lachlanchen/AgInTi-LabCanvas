@@ -21,6 +21,13 @@ For a batch that finishes but does not send, check header OCR and native receipt
 before rerunning research. See [batch and wide-window recovery](../../../references/wechat-batch-and-wide-window-recovery-2026-10-27.md)
 for Channels scan geometry, verified original-video delivery, and interruption coverage.
 
+An unlocked desktop can still be undeliverable. A foreign always-on-top
+dialog can cover the chat list even when WeChat has focus. On the dedicated
+X display the sender holds the GUI lock, moves only the WeChat main window
+to free space if necessary, and checks its actual position. No clear
+position means defer, not click through the dialog. A dry open proves
+navigation only; a text send requires a matching native outbound receipt.
+
 For failed daily reports, distinguish unavailable reviewers from content defects
 and resume the source-bound reviewed draft. Native header OCR must exclude
 toolbar columns and message-body lines. See

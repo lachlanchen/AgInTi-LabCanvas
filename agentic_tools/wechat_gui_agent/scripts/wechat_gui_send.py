@@ -155,25 +155,24 @@ def main() -> int:
     env["XAUTHORITY"] = env.get("XAUTHORITY", "")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    window = wait_for_main_wechat_window(
-        env,
-        timeout=float(os.environ.get("WECHAT_MAIN_WINDOW_WAIT_SECONDS", "15")),
-    )
-    if not window:
-        raise SystemExit(f"No visible WeChat window found on DISPLAY={args.display}. Log in first.")
-    close_secondary_wechat_windows(env, window)
-    if window.width < 500 or window.height < 500:
-        screenshot(env, args.output_dir / "login_or_small_window.png")
-        raise SystemExit(
-            "WECHAT_ENTRY_REQUIRED: WeChat is visible but not in the main chat UI; "
-            "click Enter Weixin or approve login on phone first."
-        )
-
     PRIVATE.mkdir(parents=True, exist_ok=True)
     lock_path = PRIVATE / "wechat_gui_send.lock"
     results = []
     with lock_path.open("w", encoding="utf-8") as lock:
         acquire_gui_send_lock(lock, timeout_seconds=lock_wait_seconds)
+        window = wait_for_main_wechat_window(
+            env, timeout=float(os.environ.get("WECHAT_MAIN_WINDOW_WAIT_SECONDS", "15"))
+        )
+        if not window:
+            raise SystemExit(f"No visible WeChat window found on DISPLAY={args.display}. Log in first.")
+        if window.width < 500 or window.height < 500:
+            screenshot(env, args.output_dir / "login_or_small_window.png")
+            raise SystemExit(
+                "WECHAT_ENTRY_REQUIRED: WeChat is visible but not in the main chat UI; "
+                "click Enter Weixin or approve login on phone first."
+            )
+        window = unobstructed_wechat_window(env, window)
+        close_secondary_wechat_windows(env, window)
         for index, target in enumerate(targets, start=1):
             result = send_one(
                 env,
@@ -2311,6 +2310,58 @@ def focused_window(env: dict[str, str]) -> Window | None:
             int(values["HEIGHT"]),
         )
     return None
+
+
+def overlaps(a: Window, b: Window) -> bool:
+    return (a.x < b.x + b.width and b.x < a.x + a.width
+            and a.y < b.y + b.height and b.y < a.y + a.height)
+
+
+def clear_position(main: Window, blockers: list[Window], width: int, height: int) -> Window | None:
+    if not any(overlaps(main, other) for other in blockers):
+        return main
+    xs = {main.x, 0, width - main.width}
+    ys = {main.y, 0, height - main.height}
+    for other in blockers:
+        xs.update((other.x + other.width + 16, other.x - main.width - 16))
+        ys.update((other.y + other.height + 16, other.y - main.height - 16))
+    slots = (Window(main.wid, x, y, main.width, main.height) for x in xs for y in ys
+             if 0 <= x <= width - main.width and 0 <= y <= height - main.height)
+    return min((slot for slot in slots if not any(overlaps(slot, other) for other in blockers)),
+               key=lambda w: ((w.x - main.x) ** 2 + (w.y - main.y) ** 2, w.x, w.y), default=None)
+
+
+def unobstructed_wechat_window(env: dict[str, str], main: Window) -> Window:
+    # Root screenshots and clicks both see a foreign pinned dialog, even when
+    # WeChat has keyboard focus. Only reposition our client on its private X display.
+    if env.get("DISPLAY") != env.get("WECHAT_DEDICATED_DISPLAY", ":97") or not shutil.which("wmctrl"):
+        return main
+    listing = run(["wmctrl", "-lxG"], env=env, check=False).stdout
+    rows = [s.split(None, 8) for s in listing.splitlines()]
+    rows = [r for r in rows if len(r) == 9 and re.fullmatch(r"0x[0-9a-fA-F]+", r[0])]
+    own = next((r for r in rows if int(r[0], 16) == int(main.wid, 0)), None)
+    if not own or own[6].lower() != "wechat.wechat" or own[8] not in {"WeChat", "Weixin", "微信"}:
+        return main
+    blockers = []
+    for r in rows:
+        if r[1] not in {own[1], "-1"} or r[6].lower() == own[6].lower():
+            continue
+        state = run(["xprop", "-id", r[0], "_NET_WM_STATE"], env=env, check=False).stdout
+        if "_NET_WM_STATE_ABOVE" in state and "_NET_WM_STATE_HIDDEN" not in state:
+            blockers.append(Window(r[0], *map(int, r[2:6])))
+    if not any(overlaps(main, other) for other in blockers):
+        return main
+    dimensions = run(["xdotool", "getdisplaygeometry"], env=env).stdout.split()
+    slot = clear_position(main, blockers, *map(int, dimensions))
+    if slot:
+        run(["wmctrl", "-ir", own[0], "-e", f"0,{slot.x},{slot.y},-1,-1"], env=env, check=False)
+        for _ in range(5):
+            actual = find_wechat_window(env)
+            if (actual and actual.wid == main.wid
+                    and not any(overlaps(actual, other) for other in blockers)):
+                return actual
+            time.sleep(0.1)
+    raise RuntimeError("WECHAT_SEND_BUSY: pinned window obstructs WeChat; no verified clear position")
 
 
 def close_secondary_wechat_windows(env: dict[str, str], main: Window) -> None:
