@@ -31,6 +31,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from wechat_agent_backend import run_agent_session, select_agent_backend  # noqa: E402
+from wechat_video_source_policy import finder_download_source_blocked  # noqa: E402
 
 WECHAT_PRIVATE = ROOT / "agentic_tools" / "wechat_gui_agent" / ".private"
 WECOM_PRIVATE = ROOT / "agentic_tools" / "wecom_agent" / ".private"
@@ -964,6 +965,7 @@ def queue_health(
     historical_coverage_unresolved_ids: list[str] = []
     historical_coverage_categories: dict[str, int] = {}
     recent_failed_ids: list[str] = []
+    source_blocked_ids: list[str] = []
     deferred_delivery_ids: list[str] = []
     superseded_failed_ids: list[str] = []
     delivered_inspiration_at: dict[str, datetime] = {}
@@ -983,6 +985,12 @@ def queue_health(
             delivered_inspiration_at[scope] = delivered_at
     for task_id, task in latest.items():
         status = str(task.get("status") or "")
+        result = task.get("result")
+        if status == "source_blocked" or (
+            status == "done" and isinstance(result, dict)
+            and finder_download_source_blocked(task, result)
+        ):
+            source_blocked_ids.append(task_id)
         delivered_proactive = delivered_proactive_inspiration(task_id, task)
         failed_at = parse_timestamp(
             task.get("completed_at")
@@ -1073,6 +1081,10 @@ def queue_health(
         "stale_ids": stale_ids[:20],
         "coverage_unresolved_ids": coverage_unresolved_ids[:20],
         "recent_failed_ids": recent_failed_ids[:20],
+        # Source limitations are visible, but restarting a healthy transport
+        # or replaying the same feedback will not recover the missing video.
+        "source_blocked_count": len(source_blocked_ids),
+        "source_blocked_ids": source_blocked_ids[-20:],
         "deferred_delivery_ids": deferred_delivery_ids[:20],
         "superseded_failed_ids": superseded_failed_ids[:20],
         "historical_coverage_unresolved_count": len(

@@ -381,6 +381,21 @@ class WeChatTransportStallGuardTests(unittest.TestCase):
         self.assertEqual(result["task_count"], 1)
         self.assertEqual(result["invalid_lines"], 0)
 
+    def test_source_blocker_visible_without_restarting_or_replaying_transport(self) -> None:
+        legacy = {"id": "old", "status": "done", "result": {"files": []},
+                  "route_decision": {"route_kind": "file_download_or_save", "delivery_mode": "chat_attachment"},
+                  "preflight": {"shipinhao_media_transcript": {"status": "failed", "profile": {"object_id": "x"}}}}
+        rows = [legacy, {"id": "new", "status": "source_blocked"},
+                {**legacy, "id": "recovered", "result": {"files": ["recovered.mp4"]}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            queue.write_text("\n".join(json.dumps(row) for row in rows))
+            result = guard.queue_health(queue)
+        self.assertEqual(result["source_blocked_ids"], ["old", "new"])
+        self.assertEqual(result["source_blocked_count"], 2)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(guard.queue_health_issue("wechat", result))
+
     def test_queue_health_uses_reprocess_time_for_recovered_pending_task(self) -> None:
         now = datetime(2026, 7, 22, 12, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:

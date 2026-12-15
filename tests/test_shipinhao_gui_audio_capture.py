@@ -192,6 +192,18 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
             self.assertEqual(result["status"], "share_link_recovered")
             self.assertEqual(close.call_count, 4)
             capture.assert_not_called()
+            cleanup_error = module.CaptureFailure("closing", error_code="finder_player_close_pending",
+                                                  failure_stage="player_close")
+            close.side_effect = [None, cleanup_error, None, cleanup_error, cleanup_error]
+            with mock.patch.object(module.sys, "stderr"):
+                self.assertEqual(module.capture_exact_card_from_chat(**args)["status"], "share_link_recovered")
+                recover.return_value = {"status": "unavailable", "error_code": "native_copy_link_action_missing"}
+                with self.assertRaises(module.CaptureFailure) as error:
+                    module.capture_exact_card_from_chat(**args)
+                self.assertEqual(error.exception.error_code, "native_copy_link_action_missing")
+                with self.assertRaises(module.CaptureFailure) as error:
+                    module.capture_exact_card_from_chat(**args)
+                self.assertEqual(error.exception.error_code, "finder_player_close_pending")
 
     def test_unresponsive_player_cleanup_is_bounded_and_never_force_destroys(self) -> None:
         module = load_module()
@@ -205,6 +217,17 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
         self.assertEqual(error.exception.error_code, "finder_player_close_pending")
         gui.request_close.assert_called_once_with("20", display_name=":97", protected_window_ids={"16"})
         self.assertNotIn("windowclose", str(run.call_args_list))
+
+    def test_player_cleanup_waits_for_delayed_normal_close_without_more_input(self) -> None:
+        module = load_module()
+        gui = mock.Mock()
+        player = {"id": "20"}
+        with mock.patch.object(module, "load_wechat_gui_module", return_value=gui), \
+             mock.patch.object(module, "find_channels_window", side_effect=[player] * 5 + [None]), \
+             mock.patch.object(module, "run") as run, mock.patch.object(module.time, "sleep"):
+            module.close_channels_players({"DISPLAY": ":97"}, excluded_window_ids={"16"})
+        gui.request_close.assert_called_once_with("20", display_name=":97", protected_window_ids={"16"})
+        run.assert_called_once()
 
     def test_card_identity_matches_traditional_ocr_to_simplified_metadata(self) -> None:
         module = load_module()

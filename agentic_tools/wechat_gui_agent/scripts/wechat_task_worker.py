@@ -74,7 +74,7 @@ from wechat_source_recovery import (
     task_needs_source_recovery,
     task_source_text as source_recovery_task_text,
 )
-from wechat_video_source_policy import require_publishable_video_source
+from wechat_video_source_policy import finder_download_source_blocked, require_publishable_video_source
 from wechat_source_knowledge import knowledge_context, store_task_knowledge
 from wechat_quote_reference import (
     exact_task_source_row,
@@ -1816,6 +1816,8 @@ def process_one(queue: Path, chat: str, *, send: bool, send_targets: Path = DEFA
             if send_now and not send_errors
             else "worker-failed-feedback-not-sent"
         )
+    elif task.get("status") == "source_blocked":
+        event_status = "sent" if send_now else "source-blocked"
     elif result_is_no_reply(result):
         event_status = "done-no-reply"
     elif result["confirmation"]:
@@ -2036,7 +2038,11 @@ def apply_send_outcome(task: dict[str, Any], result: dict[str, Any], errors: lis
         if poststage and is_video_publish_task(task):
             task["existing_video_publish_poststage"] = poststage
             task["publish_poststage_blocked_at"] = datetime.now().isoformat(timespec="seconds")
-    task["status"] = "waiting_confirmation" if result.get("confirmation") else "done"
+        task["status"] = "waiting_confirmation"
+    elif finder_download_source_blocked(task, result):
+        task["status"] = "source_blocked"
+    else:
+        task["status"] = "done"
     task.pop("send_errors", None)
     task.pop("send_deferred_reason", None)
 

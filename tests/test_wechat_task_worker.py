@@ -36,6 +36,24 @@ def load_worker():
 
 
 class WeChatTaskWorkerTests(unittest.TestCase):
+    def test_missing_finder_source_is_not_completed_by_sending_an_explanation(self):
+        worker = load_worker()
+        task = {
+            "route_decision": {"route_kind": "file_download_or_save", "delivery_mode": "chat_attachment"},
+            "preflight": {"shipinhao_media_transcript": {"status": "failed", "profile": {"object_id": "card"}}},
+        }
+        result = {"message": "Source unavailable", "files": [], "confirmation": ""}
+        worker.apply_send_outcome(task, result, [])
+        self.assertEqual(task["status"], "source_blocked")
+        worker.apply_send_outcome(task, result, ["transport failure"])
+        self.assertEqual(task["status"], "send_failed")
+        worker.apply_send_outcome(task, {**result, "confirmation": "Which file?"}, [])
+        self.assertEqual(task["status"], "waiting_confirmation")
+        self.assertFalse(worker.finder_download_source_blocked(task, {**result, "files": ["original.mp4"]}))
+        task["route_decision"]["route_kind"] = "research_or_summary"
+        worker.apply_send_outcome(task, result, [])
+        self.assertEqual(task["status"], "done")
+
     def test_interruption_prompt_keeps_unsent_original_answer_in_replacement(self):
         worker = load_worker()
         task = {"interruptions": [{"source": {"local_id": 2}, "request": "Also read this article"}]}

@@ -304,8 +304,15 @@ def capture_exact_card_from_chat(
                 manifest_path.chmod(0o600)
             return result
         finally:
-            close_channels_players(env, excluded_window_ids=main_window_ids)
-            gui.focus(env, main_window)
+            # Cleanup is not acquisition. Do not discard a verified link (or
+            # mask the actual acquisition error) if the player is slow to exit.
+            # The next GUI operation still awaits a clean player before opening.
+            try:
+                close_channels_players(env, excluded_window_ids=main_window_ids)
+            except CaptureFailure as exc:
+                print(f"Channels cleanup: {exc.error_code}", file=sys.stderr)
+            else:
+                gui.focus(env, main_window)
 
 
 def recover_share_link_from_player(
@@ -1188,11 +1195,18 @@ def close_channels_players(env: dict[str, str], *, excluded_window_ids: set[str]
         attempted.add(wid)
         run(["xdotool", "windowfocus", str(window["id"]), "key", "Escape"], env=env, check=False)
         time.sleep(0.5)
-        if find_channels_window(env, excluded_window_ids=excluded_window_ids):
+        remaining = find_channels_window(env, excluded_window_ids=excluded_window_ids)
+        if remaining and str(remaining["id"]) == wid:
             gui.request_close(wid, display_name=env.get("DISPLAY", ":97"),
                               protected_window_ids=excluded_window_ids)
-            time.sleep(0.5)
-        else:
+            # WM_DELETE_WINDOW is asynchronous. Wait for this player without
+            # repeatedly sending input or closing a replacement window by ID.
+            for _poll in range(10):
+                time.sleep(0.25)
+                remaining = find_channels_window(env, excluded_window_ids=excluded_window_ids)
+                if not remaining or str(remaining["id"]) != wid:
+                    break
+        if not remaining:
             return
     if find_channels_window(env, excluded_window_ids=excluded_window_ids):
         raise CaptureFailure("native Channels cleanup exceeded its window bound",
