@@ -80,12 +80,39 @@ that contract. Use polite, ownership-checked window close requests for native
 preview cleanup, never force-destroy application windows. A heartbeat or an
 unlocked client does not prove the player or sender is operational.
 
+When a group goes quiet, compare the newest native row on **each shard**
+with its monitor cursor, in-flight references, queued message ledger
+(including interruptions), then the outgoing receipt. A current cursor
+proves intake, not completion. Check `queues.wechat.outcome_review` in
+`output/transport-health/latest.json` even when transport health is green.
+It groups the last 72 hours of source blockers, execution failures and
+unverified deliveries. These are review records, not a queue to replay.
+Never resend a possibly committed message without reconciling the receipt.
+
+Independent native article and Channels cards get separate worker tasks,
+even in the same poll. No classification call or neighboring attachment
+scan is needed. Accompanying instructions, quotes and mixed batches still
+go through the agent. Checkpoint the remaining shard/local IDs before the
+next turn. Card titles and captions cannot authorize publication.
+
+For slow replies, time an isolated read-only text turn before changing
+`agent_router.timeout_seconds` or `codex.timeout_seconds`. A 25-second
+deadline can terminate a valid response; 40 seconds is a useful starting
+point on a slower host. A generic fallback timeout must not extend a fast
+turn. Check provider errors independently: quota remaining does not prove
+model availability, and an HTTP 402 from a fallback provider is not a
+WeChat login failure. Never put provider diagnostics in group chat.
+
 Finder cards bypass generic thumbnail/media scans. After an expired embedded
 URL, use the identity-checked native share menu with `--share-link-only`, then
 hand the copied URL explicitly to the existing original-video transcriber via
 `--recovered-share-url`. Release the GUI lock before download/ASR. Do not silently
 fall back to recording. The source-knowledge reference above records the live
 card-only verification and the client-specific menu/OCR details.
+Never select Share by toolbar coordinates. Client scaling can move Like to
+that position without changing the window size. Require one matching arrow
+in both the player and the visible screen; otherwise use only a verified
+Copy Link menu action or stop. A copied link is not a downloaded video.
 
 Card and resolved-link identity fields retain their full caption and author;
 never compare independently truncated previews or accept a common prefix.

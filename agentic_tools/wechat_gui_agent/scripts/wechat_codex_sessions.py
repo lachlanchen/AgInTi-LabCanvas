@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import errno
 import hashlib
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from file_lock import fcntl_compat as fcntl
 from wechat_workspace import codex_workspace_permissions
@@ -42,6 +43,30 @@ SESSION_KEY_DIGEST_LENGTH = 12
 CURRENT_SESSION_KEY_RE = re.compile(r"^v2:[0-9a-z_.-]+-[0-9a-f]{12}:[0-9a-z_.-]+$")
 
 
+@contextmanager
+def chat_turn_lock(handle: Any, role: str) -> Iterator[bool]:
+    """Bound fast chat contention without permitting overlapping worker turns."""
+    if role in {"route", "fast", "completion_audit", "completion-audit"}:
+        if not acquire_exclusive_lock(handle):
+            yield False
+            return
+    else:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    try:
+        yield True
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def chat_turn_busy(backend: str) -> dict[str, Any]:
+    return {
+        "ok": False, "backend": backend, "returncode": 124,
+        "thread_id": "", "message": "", "reason": "chat_turn_lock_timeout",
+        "stderr_tail": "timed out waiting for chat turn lock", "stdout_tail": "",
+        "execution_started": False, "tool_activity": False,
+    }
+
+
 def run_codex_session(
     prompt: str,
     *,
@@ -65,8 +90,9 @@ def run_codex_session(
     # Serialize one exact chat/role thread, while allowing unrelated chats and
     # lightweight router turns to run concurrently. The registry lock below is
     # deliberately held only for short read/write transactions.
-    with execution_lock_path.open("w", encoding="utf-8") as execution_lock:
-        fcntl.flock(execution_lock, fcntl.LOCK_EX)
+    with execution_lock_path.open("w", encoding="utf-8") as execution_lock, chat_turn_lock(execution_lock, role) as locked:
+        if not locked:
+            return chat_turn_busy("codex")
         previous_id = read_registered_thread_id(registry_path, key) if reuse else ""
         session_rotated = bool(
             previous_id
@@ -142,7 +168,6 @@ def run_codex_session(
                 sandbox,
                 workdir,
             )
-        fcntl.flock(execution_lock, fcntl.LOCK_UN)
     return result
 
 

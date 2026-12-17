@@ -32,6 +32,8 @@ from wechat_workspace import (
 from wechat_codex_sessions import (
     DEFAULT_REGISTRY,
     ROOT,
+    chat_turn_busy,
+    chat_turn_lock,
     resolve_codex_binary,
     codex_account_model_rejected,
     run_codex_session,
@@ -501,7 +503,11 @@ def run_single_backend_attempt(
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
-            timeout_seconds=configured_timeout(selected_config, role, timeout_seconds),
+            # A failover attempt already has its budget from next_backend_attempt.
+            timeout_seconds=(
+                configured_timeout(selected_config, role, timeout_seconds)
+                if primary_backend == selected else timeout_seconds
+            ),
             workdir=workdir,
             reuse=reuse,
             backend_config=selected_config,
@@ -704,6 +710,7 @@ def next_backend_attempt(
                 aginti_config,
                 str(attempt.get("role") or ""),
                 int(attempt.get("timeout_seconds") or 60),
+                failover=True,
             ),
             "fallback_reason": f"{backend}_{failure_kind}",
         }
@@ -1007,7 +1014,9 @@ def run_aginti_session(
     execution_lock_path = aginti_execution_lock_path(key)
     execution_lock_path.parent.mkdir(parents=True, exist_ok=True)
     with execution_lock_path.open("w", encoding="utf-8") as execution_lock:
-        with exclusive_lock(execution_lock):
+        with chat_turn_lock(execution_lock, role) as locked:
+            if not locked:
+                return chat_turn_busy("aginti")
             deadline = time.monotonic() + max(1, timeout_seconds)
             previous_id = read_aginti_session_id(key) if reuse else ""
             context_session_rotated = False
@@ -2345,7 +2354,7 @@ def claude_model(codex_model: str, *, role: str, backend_config: dict[str, Any])
     return "" if str(codex_model or "").startswith("gpt-") else str(codex_model or "").strip()
 
 
-def configured_timeout(backend_config: dict[str, Any], role: str, fallback: int) -> int:
+def configured_timeout(backend_config: dict[str, Any], role: str, fallback: int, *, failover: bool = False) -> int:
     role_timeout = backend_config.get(f"{role}_timeout_seconds")
     # Worker policy already budgets substantive work and escalation. A short
     # chat default must not silently cap every fallback worker at the same limit.
@@ -2354,6 +2363,12 @@ def configured_timeout(backend_config: dict[str, Any], role: str, fallback: int)
         return int(fallback)
     try:
         configured = max(1, int(raw))
+        # A generic provider budget must not turn a short routing attempt
+        # into a multi-minute block on the per-chat receive loop.
+        if failover and role_timeout is None and (
+            is_conversational_agent_role(role) or role.replace("_", "-") == "completion-audit"
+        ):
+            return min(configured, int(fallback))
         return max(configured, int(fallback)) if role == "worker" and role_timeout is None else configured
     except (TypeError, ValueError):
         return int(fallback)

@@ -38,6 +38,14 @@ class WeChatAgentBackendTests(unittest.TestCase):
             {**config, "worker_timeout_seconds": 90}, "worker", 600,
         ), 90)
 
+    def test_generic_fallback_timeout_cannot_extend_monitor_turns(self) -> None:
+        backend = load_backend()
+        for role in ("route", "fast", "completion_audit", "completion-audit"):
+            with self.subTest(role=role):
+                self.assertEqual(backend.configured_timeout({"timeout_seconds": 120}, role, 25, failover=True), 25)
+                self.assertEqual(backend.configured_timeout({"timeout_seconds": 10}, role, 25, failover=True), 10)
+                self.assertEqual(backend.configured_timeout({f"{role}_timeout_seconds": 40}, role, 25, failover=True), 40)
+
     def test_worker_json_cannot_wrap_internal_guard_feedback_as_a_reply(self) -> None:
         backend = load_backend()
         prompt = "Return one strict JSON object and no prose"

@@ -935,6 +935,7 @@ def queue_health(
     stale_pending_seconds: float = 14_400.0,
     coverage_alert_seconds: float = 21_600.0,
     failure_alert_seconds: float = 21_600.0,
+    review_seconds: float = 72 * 3600,
 ) -> dict[str, Any]:
     if not path.exists():
         return {"ok": True, "exists": False, "active": 0, "pending": 0, "stale_ids": []}
@@ -966,6 +967,7 @@ def queue_health(
     historical_coverage_categories: dict[str, int] = {}
     recent_failed_ids: list[str] = []
     source_blocked_ids: list[str] = []
+    review: dict[str, list[str]] = {}
     deferred_delivery_ids: list[str] = []
     superseded_failed_ids: list[str] = []
     delivered_inspiration_at: dict[str, datetime] = {}
@@ -986,10 +988,11 @@ def queue_health(
     for task_id, task in latest.items():
         status = str(task.get("status") or "")
         result = task.get("result")
-        if status == "source_blocked" or (
+        blocked_source = status == "source_blocked" or (
             status == "done" and isinstance(result, dict)
             and finder_download_source_blocked(task, result)
-        ):
+        )
+        if blocked_source:
             source_blocked_ids.append(task_id)
         delivered_proactive = delivered_proactive_inspiration(task_id, task)
         failed_at = parse_timestamp(
@@ -1008,6 +1011,16 @@ def queue_health(
         )
         if superseded_proactive:
             superseded_failed_ids.append(task_id)
+        # An idle, healthy transport is not proof of task completion. Keep
+        # this audit separate from actions that restart clients or retry sends.
+        if failed_at and 0 <= (now - failed_at).total_seconds() < review_seconds:
+            if blocked_source:
+                review.setdefault("source_blocked", []).append(task_id)
+            elif status in {"send_uncertain", "send_failed", "send_expired"}:
+                review.setdefault("delivery_unverified", []).append(task_id)
+            elif (status in {"worker_failed", "failed", "error"}
+                  and not delivered_proactive and not superseded_proactive):
+                review.setdefault("execution_failed", []).append(task_id)
         if status in {"send_deferred_artifact", "send_deferred_locked", "send_failed", "send_expired"}:
             # Expiring retries prevents backlog spam; it does not prove delivery.
             attempted = parse_timestamp(
@@ -1085,6 +1098,12 @@ def queue_health(
         # or replaying the same feedback will not recover the missing video.
         "source_blocked_count": len(source_blocked_ids),
         "source_blocked_ids": source_blocked_ids[-20:],
+        "outcome_review": {
+            "window_seconds": int(review_seconds),
+            "needs_review": bool(review),
+            "counts": {key: len(ids) for key, ids in review.items()},
+            "task_ids": {key: ids[-20:] for key, ids in review.items()},
+        },
         "deferred_delivery_ids": deferred_delivery_ids[:20],
         "superseded_failed_ids": superseded_failed_ids[:20],
         "historical_coverage_unresolved_count": len(

@@ -37,6 +37,27 @@ def load_sessions():
 
 
 class WeChatCodexSessionTests(unittest.TestCase):
+    def test_busy_route_lock_does_not_stall_or_start_a_second_turn(self) -> None:
+        sessions = load_sessions()
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Path(tmp) / "sessions.json"
+            lock = sessions.session_execution_lock_path(registry, sessions.session_key("Shares", "route"))
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            with (
+                lock.open("w") as handle,
+                sessions.chat_turn_lock(handle, "route") as acquired,
+                mock.patch.dict(os.environ, {"WECHAT_CODEX_REGISTRY_LOCK_TIMEOUT_SECONDS": "0"}),
+                mock.patch.object(sessions, "run_codex_across_accounts", side_effect=AssertionError),
+            ):
+                self.assertTrue(acquired)
+                result = sessions.run_codex_session(
+                    "test", chat_name="Shares", role="route", model="test", reasoning_effort="low",
+                    sandbox="read-only", timeout_seconds=25, registry_path=registry,
+                )
+                self.assertEqual(result["reason"], "chat_turn_lock_timeout")
+                self.assertFalse(result["execution_started"])
+                self.assertFalse(result["tool_activity"])
+
     def test_worker_session_rotates_after_bounded_turn_count(self) -> None:
         sessions = load_sessions()
         with tempfile.TemporaryDirectory() as tmp:
@@ -532,9 +553,9 @@ class WeChatCodexSessionTests(unittest.TestCase):
 
     def test_busy_registry_lock_does_not_block_agent_turn(self) -> None:
         sessions = load_sessions()
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            sessions, "acquire_exclusive_lock", return_value=False
-        ), mock.patch.object(
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"WECHAT_CODEX_REGISTRY_LOCK_TIMEOUT_SECONDS": "0"}
+        ), sessions.registry_lock_path(Path(tmp) / "sessions.local.json").open("w") as registry_lock, mock.patch.object(
             sessions,
             "run_codex_once",
             return_value={
@@ -546,6 +567,7 @@ class WeChatCodexSessionTests(unittest.TestCase):
                 "stdout_tail": "",
             },
         ):
+            self.assertTrue(sessions.acquire_exclusive_lock(registry_lock))
             result = sessions.run_codex_session(
                 "new message",
                 chat_name="LabAgent",

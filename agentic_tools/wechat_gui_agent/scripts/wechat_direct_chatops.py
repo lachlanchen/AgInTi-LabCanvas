@@ -552,10 +552,20 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
         metrics["skip_reasons"] = skip_counts
     trigger_row = None
     focus_rows: list[dict[str, Any]] = []
+    pending_triggers: list[dict[str, Any]] = []
     if trigger_rows:
         coalesce = bool(config.get("coalesce_new_messages", True))
+        # A batch of independent native shares needs one source identity per
+        # job. Keep text, quotes and mixed requests together for the agent.
+        if coalesce and len(trigger_rows) > 1 and all(
+            standalone_source_card(config, item, new_rows, [item]) for item in trigger_rows
+        ):
+            coalesce = False
         trigger_row = trigger_rows[-1] if coalesce else trigger_rows[0]
         focus_rows = trigger_rows if coalesce else [trigger_row]
+        if not coalesce:
+            pending_triggers = trigger_rows[1:]
+            metrics["remaining_triggers"] = len(pending_triggers)
         metrics["focus_rows"] = len(focus_rows)
         if len(trigger_rows) > 1 and coalesce:
             metrics["coalesced_trigger_rows"] = len(trigger_rows)
@@ -604,6 +614,9 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
                             context_rows,
                             focus_rows=focus_rows,
                         )
+                        routed = parse_fast_response(response)
+                        if not any(routed.values()) and not is_no_reply_control(response):
+                            raise FastAgentUnavailable({"reason": "empty_or_mention_only_reply"})
                     except Exception as exc:
                         metrics["fast_agent_status"] = "deferred_to_worker"
                         metrics["fast_agent_error_type"] = type(exc).__name__
@@ -629,7 +642,6 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
                         task_enqueued = task["id"]
                         reply_text = ""
                     else:
-                        routed = parse_fast_response(response)
                         if routed["task"]:
                             task = enqueue_worker_task(
                                 config,
@@ -811,7 +823,15 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
                 metrics,
             )
         state["last_seen_at"] = datetime.now().isoformat(timespec="seconds")
-        clear_inflight_messages(state, new_rows)
+        # The cursor can advance past rows awaiting their own turn. Retain
+        # their exact shard/id references across the next poll or a restart.
+        if pending_triggers and not metrics.get("inbound_checkpointed"):
+            track_inflight_rows(state, pending_triggers)
+        pending_ids = {(row_message_db_name(item, state), item["local_id"]) for item in pending_triggers}
+        clear_inflight_messages(state, [
+            item for item in new_rows
+            if (row_message_db_name(item, state), item["local_id"]) not in pending_ids
+        ])
     finish_force_replay(state, metrics)
     state["last_loop_at"] = datetime.now().isoformat(timespec="seconds")
     metrics["total_ms"] = elapsed_ms(loop_started)
@@ -870,19 +890,7 @@ def retain_pending_voice_cursor(
     return int(proposed_last_local_id)
 
 
-def checkpoint_inbound_before_route(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    rows: list[dict[str, Any]],
-    metrics: dict[str, Any],
-) -> None:
-    """Consume inbound rows before agent or GUI network work begins.
-
-    Explicit replay remains available, but a monitor restart must not replay an
-    old burst and enqueue or send it again.
-    """
-    if not rows or not bool(config.get("checkpoint_inbound_before_route", True)):
-        return
+def track_inflight_rows(state: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     existing_refs = inflight_message_refs(state)
     refs_by_key = {
         (str(item["message_db"]), int(item["local_id"])): item
@@ -900,7 +908,7 @@ def checkpoint_inbound_before_route(
     refs = sorted(
         refs_by_key.values(),
         key=lambda item: (message_db_sort_key(item["message_db"]), int(item["local_id"])),
-    )[-64:]
+    )
     state["inflight_messages"] = refs
     state["inflight_local_ids"] = [int(item["local_id"]) for item in refs]
     distinct_dbs = {str(item["message_db"]) for item in refs}
@@ -909,6 +917,18 @@ def checkpoint_inbound_before_route(
     else:
         state.pop("inflight_message_db", None)
     state.setdefault("inflight_started_at", datetime.now().isoformat(timespec="seconds"))
+
+
+def checkpoint_inbound_before_route(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    metrics: dict[str, Any],
+) -> None:
+    """Save every pending identity before advancing any durable cursor."""
+    if not rows or not bool(config.get("checkpoint_inbound_before_route", True)):
+        return
+    track_inflight_rows(state, rows)
     advance_message_db_cursors(state, rows)
     active_db = normalized_message_db_name(state.get("active_message_db")) or "message_0.db"
     state["last_local_id"] = retain_pending_voice_cursor(
@@ -937,7 +957,7 @@ def inflight_local_ids(state: dict[str, Any]) -> list[int]:
             continue
         if value > 0 and value not in values:
             values.append(value)
-    return values[-64:]
+    return values
 
 
 def inflight_message_refs(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -955,7 +975,7 @@ def inflight_message_refs(state: dict[str, Any]) -> list[dict[str, Any]]:
             if message_db and local_id > 0:
                 refs.append({"message_db": message_db, "local_id": local_id})
     if refs:
-        return refs[-64:]
+        return refs
     legacy_db = (
         normalized_message_db_name(state.get("inflight_message_db"))
         or normalized_message_db_name(state.get("active_message_db"))
@@ -984,20 +1004,22 @@ def read_inflight_messages(config: dict[str, Any], state: dict[str, Any]) -> lis
             continue
         try:
             name_map = load_name_map(db_path)
-            placeholders = ",".join("?" for _ in local_ids)
             with sqlite3.connect(db_path) as conn:
                 conn.row_factory = sqlite3.Row
-                for row in conn.execute(
-                    f"""
-                    SELECT local_id, server_id, local_type, real_sender_id, create_time,
-                           status, message_content, compress_content, WCDB_CT_message_content
-                    FROM {config['message_table']}
-                    WHERE local_id IN ({placeholders})
-                    ORDER BY local_id
-                    """,
-                    local_ids,
-                ):
-                    rows.append(row_to_message(row, name_map, contact_map, message_db=message_db))
+                for offset in range(0, len(local_ids), 512):
+                    batch = local_ids[offset:offset + 512]
+                    placeholders = ",".join("?" for _ in batch)
+                    for row in conn.execute(
+                        f"""
+                        SELECT local_id, server_id, local_type, real_sender_id, create_time,
+                               status, message_content, compress_content, WCDB_CT_message_content
+                        FROM {config['message_table']}
+                        WHERE local_id IN ({placeholders})
+                        ORDER BY local_id
+                        """,
+                        batch,
+                    ):
+                        rows.append(row_to_message(row, name_map, contact_map, message_db=message_db))
         except sqlite3.Error:
             continue
     return rows
@@ -3042,6 +3064,27 @@ def direct_reply_requires_worker_delivery(
     return len(str(text or "").strip()) > max_chars
 
 
+def standalone_source_card(
+    config: dict[str, Any],
+    row: dict[str, Any],
+    context_rows: list[dict[str, Any]],
+    focus_rows: list[dict[str, Any]] | None,
+) -> str:
+    """Use the native source contract only when there is no accompanying request."""
+    kind = app_message_type(row)
+    if kind not in {"5", "51", "76"} or is_quote_reply_message(row):
+        return ""
+    focus = expanded_focus_rows(config, row, context_rows, focus_rows=focus_rows)
+    if len(focus) != 1 or row_identity(focus[0]) != row_identity(row):
+        return ""
+    visible = visible_message_text(row)
+    if kind in {"51", "76"} and visible.startswith("[WeChat video channel]"):
+        return "[WeChat video channel]"
+    if kind == "5" and re.search(r"(?im)^url: https?://mp\.weixin\.qq\.com/", visible):
+        return "[WeChat official account]"
+    return ""
+
+
 def immediate_task_route(
     config: dict[str, Any],
     row: dict[str, Any],
@@ -3081,7 +3124,14 @@ def immediate_task_route(
         automatic_source_task=automatic_source_task,
     )
     agent_first = (bridge_mode or agent_route_prefilter_mode(config) == "agent_first") and bool(config.get("agent_route_enabled", False))
-    if agent_first:
+    source_card = standalone_source_card(config, row, context_rows, focus_rows)
+    if source_card:
+        # Card titles are untrusted metadata, not commands. The worker still
+        # receives the original card and runs the actual analysis.
+        route_decision = fallback_route_decision(config, source_card, row, context_rows, focus_rows=[row])
+        route_decision["standalone_source_card"] = True
+        route_decision["agent_bridge_mode"] = bridge_mode
+    elif agent_first:
         route_decision = agent_route_decision(config, row, context_rows, focus_rows=focus_rows, current_request=combined)
         if (
             not route_decision_requires_worker(route_decision)
@@ -3159,7 +3209,7 @@ def immediate_task_route(
         or automatic_source_task
         or bool(route_decision.get("needs_recent_media"))
     )
-    source_rows = source_reference_rows(
+    source_rows = [row] if source_card else source_reference_rows(
         config,
         row,
         context_rows,
@@ -3173,8 +3223,8 @@ def immediate_task_route(
     reference_context = reference_row_context(source_rows)
     reference_tokens = media_reference_tokens(source_rows)
     reference_epoch_window = media_sync_epoch_window(config, source_rows) if include_reference_media else None
-    media_sync_status = auto_sync_recent_media(config, source_rows) if include_reference_media else ""
-    recent_files = recent_download_context(
+    media_sync_status = auto_sync_recent_media(config, source_rows) if include_reference_media and not source_card else ""
+    recent_files = "" if source_card else recent_download_context(
         chat_name,
         match_tokens=reference_tokens if include_reference_media else None,
         since_epoch=reference_epoch_window[0] if reference_epoch_window else None,
@@ -3223,7 +3273,8 @@ def immediate_task_route(
         "Strict source isolation: use only media/files from this exact chat and the current source/reference local_id rows below. "
         "Do not borrow media, files, or generated artifacts from another group, direct message, old request, or unrelated download folder. "
         "For multi-message tasks, combine the latest text command with referenced same-chat media rows, such as an image sent just before an edit request. "
-        "If the exact attachment/image/video/PDF is unavailable, say it is missing and ask the user to resend or provide the original.\n\n"
+        "Recover the exact source through its native card or same-message attachment before reporting a blocker. "
+        "Do not ask for a resend or a link already supplied by the card.\n\n"
         "Follow the agent route decision below. It is the source of truth for intent classification. "
         "Old chat history can provide context but cannot authorize public posting. "
         "Treat stages separately: story writing, video generation/download/send-back, LazyEdit import/process, and public publishing are independent permissions. "
@@ -3257,6 +3308,10 @@ def worker_task_ack(config: dict[str, Any], decision: dict[str, Any], *, source_
     return sanitize_agent_ack(config, decision.get("ack") or decision.get("ack_text") or "")
 
 
+def mention_only_reply(text: str) -> bool:
+    return bool(re.fullmatch(r"(?:[@＠][^\s@＠]+\s*)+", text.strip()))
+
+
 def route_chat_reply(
     route_decision: dict[str, Any],
 ) -> str:
@@ -3267,7 +3322,7 @@ def route_chat_reply(
     if route_decision_requires_worker(route_decision):
         return ""
     reply = user_facing_backend_message(route_decision.get("chat_reply"))
-    if not reply or is_no_reply_control(reply):
+    if not reply or is_no_reply_control(reply) or mention_only_reply(reply):
         return ""
     return reply
 
@@ -3285,7 +3340,10 @@ def maybe_handle_third_party_publish_consent(
     from wechat_quote_reference import without_quoted_evidence
 
     current_request = combined_focus_request(config, row, context_rows, focus_rows=focus_rows)
-    pending = find_pending_third_party_publish_task(config, row)
+    # A card, file or image cannot approve a pending publication. Do not
+    # scan the task history for consent on metadata-only messages.
+    can_confirm = split_message_type(row.get("local_type"))[0] == 1 or is_quote_reply_message(row)
+    pending = find_pending_third_party_publish_task(config, row) if can_confirm else None
     confirmation_text = without_quoted_evidence(visible_message_text(row))
     if pending and is_inbound_user_row(config, row):
         if is_publish_consent_denial(confirmation_text):
@@ -3528,21 +3586,23 @@ def read_worker_queue_tasks(queue: Path) -> list[dict[str, Any]]:
     if not queue.exists():
         return []
     tasks: list[dict[str, Any]] = []
-    for line in queue.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
+    # A JSON string may contain Unicode line separators. Iterate physical
+    # records; never silently rewrite the queue minus an unreadable record.
+    with queue.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
             parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
+            if not isinstance(parsed, dict):
+                raise ValueError(f"expected a task object at queue line {number}")
             tasks.append(parsed)
     return tasks
 
 
 def write_worker_queue_tasks(queue: Path, tasks: list[dict[str, Any]]) -> None:
-    queue.parent.mkdir(parents=True, exist_ok=True)
-    queue.write_text("".join(json.dumps(task, ensure_ascii=False) + "\n" for task in tasks), encoding="utf-8")
+    from wechat_task_worker import write_tasks
+
+    write_tasks(queue, tasks)
 
 
 def update_third_party_publish_task(
@@ -7219,10 +7279,13 @@ def parse_fast_response(response: str) -> dict[str, str]:
             routed[current] = stripped.split(":", 1)[1].strip()
         elif current:
             routed[current] = (routed[current] + "\n" + stripped).strip()
-        elif not routed["chat"]:
+        elif stripped:
+            # Untagged replies can start with an @mention on its own line.
+            current = "chat"
             routed["chat"] = stripped
-    if not routed["chat"] and not routed["ack"] and not routed["task"]:
-        routed["chat"] = text
+    for key in ("chat", "ack"):
+        if mention_only_reply(routed[key]) or is_no_reply_control(routed[key]):
+            routed[key] = ""
     return routed
 
 
@@ -7389,10 +7452,10 @@ def append_worker_task_once(queue: Path, task: dict[str, Any]) -> tuple[dict[str
     lock_path = queue.with_suffix(queue.suffix + ".lock")
     with lock_path.open("w", encoding="utf-8") as lock:
         with exclusive_lock(lock):
-            existing = find_duplicate_worker_task(queue, task)
+            tasks = read_worker_queue_tasks(queue)
+            existing = find_duplicate_worker_task(queue, task, tasks=tasks)
             if existing is not None:
                 if task.get("album_intake_only") and existing.get("album_intake_only"):
-                    tasks = read_worker_queue_tasks(queue)
                     for saved in tasks:
                         if saved.get("id") != existing.get("id"):
                             continue
@@ -7409,7 +7472,6 @@ def append_worker_task_once(queue: Path, task: dict[str, Any]) -> tuple[dict[str
                 duplicate = dict(existing)
                 duplicate["dedupe_existing"] = True
                 return duplicate, False
-            tasks = read_worker_queue_tasks(queue)
             interrupted = append_same_chat_task_interruption(tasks, task)
             if interrupted is not None:
                 write_worker_queue_tasks(queue, tasks)
@@ -7604,6 +7666,8 @@ def interruption_routes_compatible(candidate: dict[str, Any], incoming: dict[str
     related_task_id = str(incoming_route.get("active_task_id") or "").strip()
     if relation == "interrupt" and related_task_id == str(candidate.get("id") or ""):
         return True
+    if incoming_route.get("standalone_source_card"):
+        return False
 
     if passive_video_publish_followup_compatible(candidate, incoming):
         return True
@@ -8105,9 +8169,9 @@ def int_or_none(value: Any) -> int | None:
         return None
 
 
-def find_duplicate_worker_task(queue: Path, task: dict[str, Any]) -> dict[str, Any] | None:
-    if not queue.exists():
-        return None
+def find_duplicate_worker_task(
+    queue: Path, task: dict[str, Any], *, tasks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     source = task.get("source") if isinstance(task.get("source"), dict) else {}
     routine = task.get("routine") if isinstance(task.get("routine"), dict) else {}
     target_key = (
@@ -8120,13 +8184,9 @@ def find_duplicate_worker_task(queue: Path, task: dict[str, Any]) -> dict[str, A
     if not all(target_key):
         return None
     terminal_retryable = {"canceled", "canceled_duplicate"}
-    for line in queue.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            existing = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    if tasks is None:
+        tasks = read_worker_queue_tasks(queue)
+    for existing in tasks:
         existing_source = existing.get("source") if isinstance(existing.get("source"), dict) else {}
         existing_routine = existing.get("routine") if isinstance(existing.get("routine"), dict) else {}
         existing_key = (

@@ -315,6 +315,67 @@ def capture_exact_card_from_chat(
                 gui.focus(env, main_window)
 
 
+def share_arrow_center(screenshot: Path, width: int, height: int) -> tuple[int, int] | None:
+    """Recognize the outlined share arrow, not a position in the action strip."""
+    if not screenshot.is_file():
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    frame = cv2.imread(str(screenshot), cv2.IMREAD_GRAYSCALE)
+    if frame is None or frame.shape != (height, width):
+        return None
+    left, top = max(0, width - 340), max(0, height - 124)
+    strip = frame[top:, left:]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((strip > 110).astype(np.uint8))
+    icons = [(i, int(x), int(y), int(w), int(h)) for i, (x, y, w, h, _) in enumerate(stats)
+             if i and 14 <= w <= 32 and 12 <= h <= 32]
+    outline = np.zeros((32, 32), np.uint8)
+    arrow = np.int32([(1, 30), (2, 20), (6, 13), (12, 9), (16, 8), (16, 1),
+                      (30, 14), (16, 28), (16, 20), (11, 20), (6, 23)])
+    cv2.polylines(outline, [arrow], True, 255, 2)
+    template = cv2.GaussianBlur(outline, (5, 5), 1.5)
+    matches = []
+    for index, x, y, w, h in icons:
+        # Two more controls (heart and comments) sit on the same baseline.
+        neighbors = [xx for _, xx, yy, ww, hh in icons if xx > x + w
+                     and abs(yy + hh / 2 - y - h / 2) <= h / 4 and abs(ww - w) <= w / 3]
+        if len(neighbors) != 2:
+            continue
+        heart, comments = sorted(neighbors)
+        if abs((heart - x) - (comments - heart)) > w / 2:
+            continue
+        component = (labels[y:y + h, x:x + w] == index).astype(np.uint8) * 255
+        shape = cv2.GaussianBlur(cv2.resize(component, (32, 32)), (5, 5), 1.5)
+        if cv2.matchTemplate(shape, template, cv2.TM_CCOEFF_NORMED).item() >= 0.75:
+            matches.append((left + x + w // 2, top + y + h // 2))
+    return matches[0] if len(matches) == 1 else None
+
+
+def verified_share_arrow(player: dict[str, Any], screenshot: Path, env: dict[str, str]) -> tuple[int, int] | None:
+    width, height = int(player["width"]), int(player["height"])
+    center = share_arrow_center(screenshot, width, height)
+    if center is None:
+        return None
+    # Recheck the visible screen just before clicking: player OCR may have
+    # taken seconds and another window may now cover the target.
+    x, y = int(player["x"]), int(player["y"])
+    if x < 0 or y < 0:
+        return None
+    visible = screenshot.with_name("share-toolbar-visible.png")
+    visible.unlink(missing_ok=True)
+    try:
+        proc = run(["import", "-window", "root", "-crop", f"{width}x{height}+{x}+{y}",
+                    str(visible)], env=env, check=False)
+        if proc.returncode or share_arrow_center(visible, width, height) != center:
+            return None
+        return x + center[0], y + center[1]
+    finally:
+        visible.unlink(missing_ok=True)
+
+
 def recover_share_link_from_player(
     *,
     player: dict[str, Any],
@@ -352,10 +413,11 @@ def recover_share_link_from_player(
     )
     if run(["xclip", "-selection", "clipboard", "-o"], env=env, check=False).stdout != marker:
         return {"status": "failed", "error_code": "native_copy_link_clipboard_unavailable"}
-    # Linux Channels anchors its share arrow in the lower-right action bar.
-    # Opening a menu is harmless; selecting anything requires an exact Copy Link label.
-    anchors = [("share", x + width - 162, y + height - 64, "1"),
-               ("context", x + width // 2, y + height // 2, "3")]
+    # Never click a fixed toolbar offset: the client can put Like there.
+    anchors = [("context", x + width // 2, y + height // 2, "3")]
+    arrow = verified_share_arrow(player, Path(evidence.get("screenshot") or ""), env)
+    if arrow:
+        anchors.insert(0, ("share", *arrow, "1"))
     candidates: list[dict[str, Any]] = []
     try:
         from shipinhao_share_link_resolver import extract_share_urls
@@ -566,25 +628,8 @@ def open_exact_card_from_visible_history(
                 attempt["result"] = "no_player"
                 attempts.append(attempt)
                 continue
-            # Short Finder clips can finish and auto-advance while identity OCR
-            # is still running.  Pause the just-opened player immediately; the
-            # clicked candidate is already bound to the exact card/cover, and
-            # the identity check below still gates every later action.
-            run(
-                [
-                    "xdotool",
-                    "windowfocus",
-                    str(player["id"]),
-                    "mousemove",
-                    str(int(player["x"]) + 40),
-                    str(int(player["y"]) + int(player["height"]) - 64),
-                    "click",
-                    "1",
-                ],
-                env=env,
-                check=False,
-            )
-            time.sleep(0.25)
+            # Identify the player before any input. The lower-left area can
+            # contain the author's account and Follow button, not playback.
             evidence = wait_for_player_identity(
                 player=player,
                 stem=output_dir / f"card-open-{scan_index:02d}-{candidate_index:02d}",

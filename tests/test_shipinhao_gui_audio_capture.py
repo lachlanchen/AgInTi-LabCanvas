@@ -39,6 +39,31 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                 self.assertGreater(region["left"] + region["width"], 697)
                 self.assertEqual(region["left"] + region["width"], width - 8)
 
+    def test_share_arrow_tracks_compact_and_large_toolbars_not_like_button(self):
+        module = load_module()
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("native card recognition requires OpenCV")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "player.png"
+            for offset, pitch, y, size in ((129, 44, 55, 18), (162, 57, 63, 21)):
+                frame = np.zeros((892, 922), np.uint8)
+                x = 922 - offset
+                for i in (-1, 1, 2):
+                    cv2.circle(frame, (x + i * pitch, 892 - y), size // 2, 230)
+                cv2.imwrite(str(path), frame)
+                self.assertIsNone(module.share_arrow_center(path, 922, 892))
+                points = np.array([[0, 17], [1, 10], [5, 6], [9, 5], [9, 0],
+                                   [17, 8], [9, 16], [9, 11], [5, 12]])
+                points = np.rint(points * (size - 1) / 17).astype(np.int32)
+                points += (x - size // 2, 892 - y - size // 2)
+                cv2.polylines(frame, [points], True, 230, 1, cv2.LINE_AA)
+                cv2.imwrite(str(path), frame)
+                self.assertEqual(module.share_arrow_center(path, 922, 892), (x, 892 - y))
+                self.assertIsNone(module.share_arrow_center(path, 1000, 892))
+
     def test_native_share_menu_copies_only_exact_link_action(self) -> None:
         module = load_module()
         clipboard_reads = 0
@@ -46,6 +71,7 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                "5\t1\t1\t1\t1\t1\t90\t240\t180\t60\t95\t转发给朋友\n"
                "5\t1\t1\t1\t2\t1\t90\t450\t180\t60\t95\t复制链接\n")
         with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(module, "verified_share_arrow", return_value=(891, 935)), \
              mock.patch.object(module.shutil, "which", return_value="/usr/bin/xclip"), \
              mock.patch.object(module, "capture_identity_evidence", return_value={"matched": True}), \
              mock.patch.object(module.subprocess, "run") as write, \
@@ -68,7 +94,7 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
             clicks = [call.args[0] for call in run.call_args_list if "click" in call.args[0]]
             self.assertEqual(len(clicks), 2)
             self.assertEqual(clicks[-1], ["xdotool", "mousemove", "700", "850", "click", "1"])
-            self.assertNotIn("3", clicks[0])
+            self.assertEqual(clicks[0][-4:], ["891", "935", "click", "1"])
 
     def test_copy_link_label_is_not_a_substring_of_another_action(self) -> None:
         module = load_module()
@@ -95,6 +121,7 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                '5\t1\t1\t1\t1\t1\t90\t450\t180\t60\t95\t复制链接\n')
         reads = 0
         with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(module, 'verified_share_arrow', return_value=(891, 935)), \
                 mock.patch.object(module.shutil, 'which', return_value='/usr/bin/xclip'), \
                 mock.patch.object(module, 'capture_identity_evidence', return_value={'matched': True}), \
                 mock.patch.object(module.subprocess, 'run') as write, \
@@ -121,6 +148,7 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                '5\t1\t1\t1\t1\t1\t90\t200\t180\t60\t95\t复制链接\n')
         reads = 0
         with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(module, 'verified_share_arrow', return_value=(891, 935)), \
                 mock.patch.object(module.shutil, 'which', return_value='/usr/bin/xclip'), \
                 mock.patch.object(module, 'capture_identity_evidence', return_value={'matched': True}) as identity, \
                 mock.patch.object(module.subprocess, 'run') as write, \
@@ -160,6 +188,8 @@ class ShipinhaoGuiAudioCaptureTests(unittest.TestCase):
                     env={"DISPLAY": ":97"}, output_dir=Path(tmp),
                     identity_terms=["Exact title"], min_term_matches=1)
                 self.assertEqual(result["status"], "unavailable")
+                self.assertFalse(any("click" in call.args[0] and call.args[0][-1] == "1"
+                                     for call in run.call_args_list))
 
     def test_share_link_only_never_records_and_releases_player(self) -> None:
         module = load_module()

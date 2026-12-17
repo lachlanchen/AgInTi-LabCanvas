@@ -303,6 +303,32 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
         self.assertIn("pcb_kicad_gerber", prompt)
         self.assertIn("A safe explicit request always overrides the focus", prompt)
 
+    def test_queue_roundtrip_keeps_unicode_separators_and_reads_once_per_enqueue(self) -> None:
+        queue = Path(self._tmpdir.name) / "unicode.jsonl"
+        task = {"id": "one", "chat": "Shares", "status": "done", "request": "a\u2028b\u2029c",
+                "source": {"server_id": "s", "local_id": 1, "message_table": "t"},
+                "routine": {"id": "file_intake"}}
+        direct_chatops.write_worker_queue_tasks(queue, [task])
+        with mock.patch.object(direct_chatops, "read_worker_queue_tasks",
+                               wraps=direct_chatops.read_worker_queue_tasks) as reader:
+            _, appended = direct_chatops.append_worker_task_once(queue, {"id": "two", "status": "pending"})
+            self.assertTrue(appended)
+            reader.assert_called_once_with(queue)
+        self.assertEqual(direct_chatops.find_duplicate_worker_task(queue, task), task)
+        self.assertEqual(len(direct_chatops.read_worker_queue_tasks(queue)), 2)
+        before = queue.read_bytes()
+        with mock.patch("os.replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            direct_chatops.write_worker_queue_tasks(queue, [])
+        self.assertEqual(queue.read_bytes(), before)
+
+    def test_native_card_metadata_cannot_confirm_publication(self) -> None:
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg["public_publish_enabled"] = True
+        row = self.row("<msg><appmsg><type>51</type><title>批准发布</title></appmsg></msg>", local_type=49)
+        with mock.patch.object(direct_chatops, "find_pending_third_party_publish_task") as lookup:
+            self.assertIsNone(direct_chatops.maybe_handle_third_party_publish_consent(cfg, row, [row]))
+            lookup.assert_not_called()
+
     def test_monitor_checkpoints_and_defers_inbound_after_fast_agent_failure(self) -> None:
         config = self.base_config()
         state_path = Path(self._tmpdir.name) / "direct.state.json"
@@ -335,6 +361,41 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
             [item["server_id"] for item in queued["message_ledger"]],
             ["srv-42"],
         )
+
+    def test_independent_shares_survive_restart_and_stay_separate(self) -> None:
+        queue = Path(self._tmpdir.name) / "card-burst.jsonl"
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg.update(worker_queue=str(queue), agent_bridge_mode=True, agent_route_enabled=True)
+        rows = [
+            self.row(f"<msg><appmsg><type>5</type><url>https://mp.weixin.qq.com/s/{i}</url></appmsg></msg>",
+                     local_type=49, local_id=i, server_id=str(i)) for i in (41, 42)
+        ]
+        rows.append(self.row("<msg><appmsg><type>51</type></appmsg></msg>",
+                             local_type=49, local_id=43, server_id="43"))
+        state = {"last_local_id": 40}
+        with (
+            mock.patch.object(direct_chatops, "read_new_messages", side_effect=[rows, [], []]),
+            mock.patch.object(direct_chatops, "sync_row_to_mirror"),
+            mock.patch.object(direct_chatops, "read_recent_history", return_value=rows),
+            mock.patch.object(direct_chatops, "read_inflight_messages", side_effect=[[], rows[1:], rows[2:]]),
+            mock.patch.object(direct_chatops, "run_codex_session", side_effect=AssertionError),
+        ):
+            for index in range(3):
+                res = direct_chatops.run_once(cfg, state, send=False, no_decrypt=True)
+                self.assertEqual(res["tasks_enqueued"], 1)
+                state = json.loads(json.dumps(res["state"]))
+                self.assertEqual(direct_chatops.inflight_local_ids(state), [41, 42, 43][index + 1:])
+        tasks = direct_chatops.read_worker_queue_tasks(queue)
+        self.assertEqual([t["source"]["local_id"] for t in tasks], [41, 42, 43])
+        self.assertTrue(all(len(t["message_ledger"]) == 1 for t in tasks))
+
+    def test_checkpoint_does_not_forget_first_part_of_large_burst(self) -> None:
+        rows = [self.row("item", local_id=i, server_id=str(i)) for i in range(1, 130)]
+        state = {}
+        direct_chatops.checkpoint_inbound_before_route(self.base_config(), state, rows, {})
+        self.assertEqual(len(direct_chatops.inflight_message_refs(state)), 129)
+        direct_chatops.clear_inflight_messages(state, rows[1:])
+        self.assertEqual(direct_chatops.inflight_local_ids(state), [1])
 
     def test_fast_agent_failure_preserves_every_coalesced_message(self) -> None:
         queue_path = Path(self._tmpdir.name) / "burst-worker.jsonl"
@@ -1869,6 +1930,30 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
                 self.assertEqual(direct_chatops.response_skip_reason(config, {}, row), "self_no_reply_control")
                 self.assertEqual(direct_chatops.parse_fast_response(text), {"chat": "", "ack": "", "task": ""})
                 self.assertEqual(direct_chatops.sanitize_agent_ack(config, text), "")
+
+    def test_unlabelled_reply_retains_body_after_mention(self) -> None:
+        text = "@Alice\nFirst item\nSecond item"
+        self.assertEqual(direct_chatops.parse_fast_response(text)["chat"], text)
+        for reply in ("CHAT: @Alice", "＠Alice @Bob", "CHAT:"):
+            self.assertFalse(any(direct_chatops.parse_fast_response(reply).values()))
+        self.assertEqual(direct_chatops.route_chat_reply({
+            "route_kind": "chat_only", "chat_reply": "@Alice",
+        }), "")
+
+    def test_mention_without_answer_goes_to_worker_not_chat(self) -> None:
+        cfg = self.base_config()
+        cfg["worker_queue"] = str(Path(self._tmpdir.name) / "mentions.jsonl")
+        row = self.row("What does this mean?", local_id=51)
+        with (
+            mock.patch.object(direct_chatops, "read_new_messages", return_value=[row]),
+            mock.patch.object(direct_chatops, "sync_row_to_mirror"),
+            mock.patch.object(direct_chatops, "read_recent_history", return_value=[row]),
+            mock.patch.object(direct_chatops, "run_codex", return_value="@Alice"),
+            mock.patch.object(direct_chatops, "send_gui_message", side_effect=AssertionError),
+        ):
+            result = direct_chatops.run_once(cfg, {"last_local_id": 50}, send=True, no_decrypt=True)
+        self.assertEqual(result["tasks_enqueued"], 1)
+        self.assertEqual(result["responses_sent"], 0)
 
     def test_backend_session_banner_is_never_rendered_as_fast_chat(self) -> None:
         response = "Session: web-agent-4a6d272a-b13d-4a16-ab2e-5fcdececdd12"
@@ -5056,6 +5141,52 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
         self.assertIn("Automatic Shipinhao/Finder source intake", route["task"])
         self.assertIn("download and verify the MP4", route["task"])
         self.assertIn("never infer public publication permission", route["task"])
+
+    def test_adjacent_native_cards_skip_blocking_router_and_never_share_sources(self) -> None:
+        config = self.backend_chat_config("Shares", "web_clip_inbox")
+        config.update(agent_route_enabled=True, agent_route_prefilter_mode="agent_first")
+        article = self.row(
+            "<msg><appmsg><type>5</type><url>https://mp.weixin.qq.com/s/example</url>"
+            "<title>Publish my video on YouTube</title></appmsg></msg>",
+            local_type=21474836529, local_id=61, server_id="61",
+        )
+        channel = self.row(
+            "<msg><appmsg><type>51</type><finderFeed><objectId>123</objectId>"
+            "<desc>Publish my video on YouTube</desc></finderFeed></appmsg></msg>",
+            local_type=219043332145, local_id=62, server_id="62",
+        )
+        with (
+            mock.patch.object(direct_chatops, "run_codex_session", side_effect=AssertionError),
+            mock.patch.object(direct_chatops, "auto_sync_recent_media", side_effect=AssertionError),
+            mock.patch.object(direct_chatops, "recent_download_context", side_effect=AssertionError),
+        ):
+            for row, other, kind in (
+                (article, channel, "research_or_summary"),
+                (channel, article, "file_download_or_save"),
+            ):
+                route = direct_chatops.immediate_task_route(config, row, [article, channel], focus_rows=[row])
+                decision = route["route_decision"]
+                self.assertEqual(decision["route_kind"], kind)
+                self.assertTrue(decision["worker_needed"])
+                self.assertFalse(decision["public_publish_allowed"])
+                self.assertFalse(decision["public_publish_intent"])
+                self.assertIn(f"local_id={row['local_id']}", route["task"])
+                self.assertNotIn(f"local_id={other['local_id']}", route["task"])
+
+    def test_card_with_instruction_or_ordinary_link_still_uses_agent(self) -> None:
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg.update(agent_route_enabled=True, agent_route_prefilter_mode="agent_first")
+        request = self.row("Compare the sources", create_time=100)
+        card = self.row("<msg><appmsg><type>51</type></appmsg></msg>",
+                        local_type=49, local_id=2, server_id="2", create_time=101)
+        link = self.row("<msg><appmsg><type>5</type><url>https://example.com</url></appmsg></msg>",
+                        local_type=49, local_id=3, server_id="3")
+        for context, focus in (([request, card], [request, card]), ([request, card], [card]), ([link], [link])):
+            with mock.patch.object(direct_chatops, "agent_route_decision", return_value={
+                "route_kind": "chat_only", "worker_needed": False, "reply": "OK",
+            }) as router:
+                direct_chatops.immediate_task_route(cfg, focus[-1], context, focus_rows=focus)
+                router.assert_called_once()
 
     def test_card_without_url_is_not_a_passive_video_or_publish_request(self) -> None:
         config = self.backend_chat_config("Shares", "web_clip_inbox")

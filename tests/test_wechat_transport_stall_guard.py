@@ -396,6 +396,26 @@ class WeChatTransportStallGuardTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIsNone(guard.queue_health_issue("wechat", result))
 
+    def test_recent_outcome_review_is_distinct_from_transport_repair(self) -> None:
+        now = datetime(2026, 12, 17, 13, 0, tzinfo=timezone.utc)
+        rows = [
+            {"id": state, "status": state, "completed_at": "2026-12-16T13:30:00+00:00"}
+            for state in ("send_uncertain", "worker_failed", "source_blocked", "done")
+        ]
+        rows.append({"id": "old", "status": "send_uncertain", "completed_at": "2026-12-01T12:00:00Z"})
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            queue.write_text("\n".join(json.dumps(row) for row in rows))
+            result = guard.queue_health(queue, now=now)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(guard.queue_health_issue("wechat", result))
+        self.assertTrue(result["outcome_review"]["needs_review"])
+        self.assertEqual(result["outcome_review"]["task_ids"], {
+            "delivery_unverified": ["send_uncertain"],
+            "execution_failed": ["worker_failed"],
+            "source_blocked": ["source_blocked"],
+        })
+
     def test_queue_health_uses_reprocess_time_for_recovered_pending_task(self) -> None:
         now = datetime(2026, 7, 22, 12, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
