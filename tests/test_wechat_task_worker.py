@@ -500,7 +500,7 @@ class WeChatTaskWorkerTests(unittest.TestCase):
                     }
                 ],
                 "worker_policy": {
-                    "model": "gpt-5.6-sol",
+                    "model": "selected-task-model",
                     "reasoning_effort": "medium",
                     "sandbox": "danger-full-access",
                     "timeout_seconds": 300,
@@ -566,7 +566,7 @@ class WeChatTaskWorkerTests(unittest.TestCase):
                 )
 
         self.assertEqual(result["files"], [str(pdf)])
-        self.assertEqual(policies[0]["model"], "gpt-5.6-sol")
+        self.assertEqual(policies[0]["model"], "selected-task-model")
         self.assertEqual(policies[0]["reasoning_effort"], "medium")
         self.assertEqual(task["message_coverage"]["status"], "covered")
         self.assertEqual(
@@ -1664,6 +1664,29 @@ This hypothesis still needs validation.
             stored["worker_error"]["type"],
             "transient_backend_unavailable",
         )
+
+    def test_failed_worker_does_not_report_an_uncertain_notice_as_deferred(self) -> None:
+        worker = load_worker()
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            worker.write_tasks(queue, [{
+                "id": "uncertain-notice", "chat": "test", "request": "one task",
+                "status": "pending", "source": {"local_id": 900},
+            }])
+            with (
+                mock.patch.object(worker, "run_worker_codex", side_effect=RuntimeError("offline")),
+                mock.patch.object(worker, "record_event") as record,
+                mock.patch.object(worker, "send_result_with_retries", return_value=[
+                    "WECHAT_GUI_SEND_UNCERTAIN: previous submission lacks a native receipt; not resending",
+                ]) as send,
+            ):
+                self.assertTrue(worker.process_one(queue, "test", send=True, send_targets=Path(tmp) / "targets.json"))
+                stored = worker.find_task(queue, "uncertain-notice")
+            send.assert_called_once()
+            self.assertEqual(stored["status"], "worker_failed")
+            self.assertEqual(stored["terminal_failure_feedback"]["status"], "unconfirmed")
+            self.assertEqual(record.call_args.kwargs["status"], "send-unconfirmed")
+            self.assertIsNone(worker.claim_next_deferred_send(queue))
 
     def test_merge_keeps_more_than_twenty_numbered_interruptions(self) -> None:
         worker = load_worker()

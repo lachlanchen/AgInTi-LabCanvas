@@ -1777,9 +1777,10 @@ def process_one(queue: Path, chat: str, *, send: bool, send_targets: Path = DEFA
         )
         task["send_suppressed_at"] = datetime.now().isoformat(timespec="seconds")
     send_errors = send_result_with_retries(result, target_chat, send_targets, task=task) if send_now else []
+    delivery_uncertain = send_errors_indicate_gui_postcommit_uncertain(send_errors)
     if terminal_failure_feedback:
         task["terminal_failure_feedback"] = {
-            "status": "sent" if send_now and not send_errors else "not_sent",
+            "status": "unconfirmed" if delivery_uncertain else ("sent" if send_now and not send_errors else "not_sent"),
             "attempted_at": datetime.now().isoformat(timespec="seconds"),
         }
     if result.get("skipped_files"):
@@ -1802,7 +1803,9 @@ def process_one(queue: Path, chat: str, *, send: bool, send_targets: Path = DEFA
         task["completed_at"] = datetime.now().isoformat(timespec="seconds")
     task["result"] = result
     rewrite_task(queue, task)
-    if send_errors and send_errors_indicate_deferable(send_errors):
+    if delivery_uncertain:
+        event_status = "send-unconfirmed"
+    elif send_errors and send_errors_indicate_deferable(send_errors):
         event_status = "send-deferred-locked"
     elif send_errors:
         event_status = "send-failed"
@@ -12296,7 +12299,7 @@ def completion_repair_policy(
     )
     effort = "medium" if substantial else "low"
     return {
-        "model": "gpt-5.6-sol",
+        "model": current.get("model") or worker_model(effort),
         "reasoning_effort": effort,
         "sandbox": str(current.get("sandbox") or worker_sandbox()),
         "timeout_seconds": min(

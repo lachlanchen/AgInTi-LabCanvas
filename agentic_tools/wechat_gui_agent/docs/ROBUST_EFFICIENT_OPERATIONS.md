@@ -1181,7 +1181,9 @@ equal every source ledger ID.
 Before a terminal worker result is delivered, a bounded low-effort
 `gpt-5.3-codex-spark` checker must classify every numbered item as covered,
 missing, or legitimately blocked. An omitted item resumes the exact worker
-session once with `gpt-5.6-sol` low or medium effort; the repair packet includes
+session once with the task's selected model at low or medium effort. When the
+task has no recorded model, the worker uses its configured model policy. A
+compatibility fallback is not the default for a corrective turn. The repair packet includes
 the exact omitted row text, sender, and source identity. The corrected response
 is audited again. If either checker or correction fails, the completed portion
 is not stalled or discarded: it is delivered with an honest pending-supplement
@@ -1191,6 +1193,10 @@ still unresolved after that retry remains visible as
 `coverage_status=unresolved_after_retry`; the transport guard reports it as a
 degraded queue instead of treating it as silent success. This guarantees that
 queue rows are never silently canceled merely because they were adjacent.
+For a failed task, `terminal_failure_feedback.status=unconfirmed` means the
+sender cannot verify whether the failure notice reached the chat. Its
+`send-unconfirmed` event is not a retry request. Check the native receipt
+before attempting any supplemental delivery.
 The numbered-message health alert excludes only exact proactive WeCom
 inspiration rows whose delivery ledger says `sent`, contains at least one sent
 part, and contains no pending parts. Such rows can retain a terminal worker or
