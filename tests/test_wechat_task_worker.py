@@ -17456,6 +17456,45 @@ stderr: noisy internal trace
         self.assertFalse(result["data"]["send_report_to_wechat"])
         self.assertEqual(result["data"]["artifact_delivery"], "local_only")
 
+    def test_image_compilation_requires_matching_nonblank_pages_and_current_request(self) -> None:
+        import shutil
+        if not shutil.which("pdftoppm") or not shutil.which("pdftotext"):
+            self.skipTest("Poppler not installed")
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        worker = load_worker()
+        task = {
+            "routine": {"id": "research_summary"},
+            "route_decision": {"route_kind": "research_or_summary"},
+            "message_ledger": [{"text": "Make a PDF [quoted A: https://example.org/a all images]"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            worker, "worker_artifact_dir", return_value=Path(tmp),
+        ):
+            pdf = Path(tmp) / "collection.pdf"
+            pages = [Image.new("RGB", (480, 600), "white") for _ in range(3)]
+            for i, page in enumerate(pages[:2]):
+                ImageDraw.Draw(page).rectangle((40, 40 + i * 250, 440, 220 + i * 250), fill="black")
+                page.save(Path(tmp) / f"image-{i+1:02d}.jpg")
+            def render(*indices):
+                pages[indices[0]].save(pdf, save_all=True, append_images=[pages[i] for i in indices[1:]])
+
+            render(0, 1)
+            self.assertEqual(worker.reader_facing_pdf_quality_issues(task, pdf), [])
+            self.assertTrue(worker.requested_image_compilation(
+                dict(task, message_ledger=[{"text": "把这些图片合成 PDF"}])))
+            report = dict(task, message_ledger=[{"text": "Make a PDF report"}])
+            self.assertIn("insufficient_reader_facing_content", worker.reader_facing_pdf_quality_issues(report, pdf))
+            self.assertFalse(worker.verified_image_compilation(
+                dict(task, execution_contract={"research_evidence": {"required": True}}), pdf))
+            for indices in ((0,), (0, 2), (0, 0), (1, 0), (0, 1, 2)):
+                with self.subTest(indices=indices):
+                    render(*indices)
+                    self.assertIn("insufficient_reader_facing_content",
+                                  worker.reader_facing_pdf_quality_issues(task, pdf))
+
     def test_reader_facing_pdf_quality_rejects_internal_work_record(self) -> None:
         worker = load_worker()
         task = {

@@ -24344,6 +24344,84 @@ def persist_pdf_render_audit(
     return {**manifest, "manifest_path": str(manifest_path.resolve())}
 
 
+def requested_image_compilation(task: dict[str, Any]) -> bool:
+    """Only a current source row (including its quote) can request an image PDF."""
+    execution = task.get("execution_contract")
+    evidence = execution.get("research_evidence") if isinstance(execution, dict) else None
+    if isinstance(task.get("daily_research"), dict) or (isinstance(evidence, dict) and evidence.get("required")):
+        return False
+    for part in [task, *(task.get("interruptions") or [])]:
+        if not isinstance(part, dict):
+            continue
+        for item in part.get("message_ledger") or []:
+            if not isinstance(item, dict):
+                continue
+            text = re.sub(r"https?://\S+", "", str(item.get("text") or ""), flags=re.I)
+            if not re.search(r"pdf", text, re.I):
+                continue
+            if re.search(r"报告|報告|分析|综述|綜述|\b(report|analysis|research)\b", text, re.I):
+                continue
+            if re.search(
+                r"\b(?:all|original|each|every)\s+(?:the\s+)?(?:images?|photos?|pictures?)\b"
+                r"|\b(?:images?|photos?|pictures?)\s+(?:to|into|as)\s+(?:a\s+)?pdf\b"
+                r"|原[图圖]|(?:所有|全部|每张|每張|这些|這些).{0,6}(?:[图圖]|照片)"
+                r"|(?:[图圖]片|照片).{0,12}(?:合|转|轉|做|制|製|整理)",
+                text, re.I,
+            ):
+                return True
+    return False
+
+
+def verified_image_compilation(task: dict[str, Any], path: Path) -> bool:
+    """Compare every visible page with its ordered task-local original, not a text layer."""
+    if not requested_image_compilation(task):
+        return False
+    root = worker_artifact_dir(task).resolve()
+    if not path.resolve().is_relative_to(root) or not path.parent.is_dir():
+        return False
+    sources = []
+    for entry in path.parent.iterdir():
+        match = re.fullmatch(r"(?:image|photo|page)[-_]?(\d+)\.(?:jpe?g|png|webp)", entry.name, re.I)
+        if match and not entry.is_symlink() and entry.is_file():
+            sources.append((int(match[1]), entry))
+    sources.sort()
+    if not 1 <= len(sources) <= 100 or [n for n, _ in sources] != list(range(1, len(sources) + 1)):
+        return False
+    try:
+        from PIL import Image, ImageChops, ImageOps, ImageStat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Include one extra page to catch an unexpected trailing page.
+            rendered = subprocess.run(
+                ["pdftoppm", "-gray", "-scale-to", "384", "-l", str(len(sources) + 1),
+                 str(path), str(Path(tmp) / "page")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+            pages = sorted(Path(tmp).glob("page-*.pgm"), key=lambda p: int(p.stem.split("-")[-1]))
+            if rendered.returncode or len(pages) != len(sources):
+                return False
+            seen = set()
+            for (_, source), page in zip(sources, pages):
+                with Image.open(source) as original, Image.open(page) as visible:
+                    if min(original.size) < 320 or original.width * original.height > 32_000_000:
+                        return False
+                    reference = ImageOps.exif_transpose(original).convert("L")
+                    if abs(reference.width / reference.height - visible.width / visible.height) > 0.03:
+                        return False
+                    expected = reference.resize((96, 96))
+                    actual = visible.resize(expected.size)
+                    contrast = ImageStat.Stat(actual).stddev[0]
+                    error = ImageStat.Stat(ImageChops.difference(expected, actual)).rms[0]
+                    if contrast < 6 or error > contrast * 0.45 or actual.tobytes() in seen:
+                        return False
+                    seen.add(actual.tobytes())
+        return True
+    except ImportError:
+        return False
+    except (OSError, ValueError, Image.DecompressionBombError, subprocess.TimeoutExpired):
+        return False
+
+
 def reader_facing_pdf_quality_issues(
     task: dict[str, Any],
     path: Path,
@@ -24361,7 +24439,7 @@ def reader_facing_pdf_quality_issues(
         return [extraction_error]
     compact = re.sub(r"\s+", " ", text).strip()
     issues: list[str] = []
-    if len(compact) < 320:
+    if len(compact) < 320 and not verified_image_compilation(task, path):
         issues.append("insufficient_reader_facing_content")
     if PDF_BROKEN_TEXT_RE.search(text):
         issues.append("broken_text_extraction")

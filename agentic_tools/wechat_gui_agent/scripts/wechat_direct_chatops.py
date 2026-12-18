@@ -555,12 +555,14 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
     pending_triggers: list[dict[str, Any]] = []
     if trigger_rows:
         coalesce = bool(config.get("coalesce_new_messages", True))
-        # A batch of independent native shares needs one source identity per
-        # job. Keep text, quotes and mixed requests together for the agent.
-        if coalesce and len(trigger_rows) > 1 and all(
-            standalone_source_card(config, item, new_rows, [item]) for item in trigger_rows
-        ):
-            coalesce = False
+        if coalesce and len(trigger_rows) > 1:
+            # Give independent sources separate jobs. Keep mixed requests,
+            # same-link follow-ups and comparisons together for the agent.
+            links = [inbox_reading_link(config, item) for item in trigger_rows]
+            if (all(links) and len(set(links)) == len(links)) or all(
+                standalone_source_card(config, item, new_rows, [item]) for item in trigger_rows
+            ):
+                coalesce = False
         trigger_row = trigger_rows[-1] if coalesce else trigger_rows[0]
         focus_rows = trigger_rows if coalesce else [trigger_row]
         if not coalesce:
@@ -2812,6 +2814,9 @@ def link_inbox_summary_instruction(row: dict[str, Any]) -> str:
         "For Shipinhao/Finder, inspect exact local media, auto-discovered wx_channel exports/API, existing visible comments, and Yuanbao/transcript/summary comments; then use exact title/author/object-ID public reconstruction when needed. Do not post comments unless explicitly requested. "
         "Return one concise, natural chat summary by default. Save working notes locally when useful, but do not include Markdown, TeX, PDF, screenshots, thumbnails, or other artifacts in `files` unless the current message explicitly asks for a file or report. "
         "When the user explicitly asks for a PDF/report, send the compiled PDF only unless source files are also requested. "
+        "For an explicit original-image compilation, keep the ordered originals beside the PDF as "
+        "image-01.jpg, image-02.jpg, etc. Render one full image per page in that order. "
+        "Do not replace missing pages with a written report. "
         f"Structured source text:\n{visible}"
     )
 
@@ -3064,6 +3069,37 @@ def direct_reply_requires_worker_delivery(
     return len(str(text or "").strip()) > max_chars
 
 
+def reading_urls(text: str) -> list[str]:
+    return [url.rstrip(".,，。)") for url in re.findall(r"""https?://[^\s<>"'\]]+""", text, re.I)]
+
+
+def single_reading_link(text: str) -> str:
+    """A single self-contained reading request, not a new instruction about ongoing work."""
+    urls = reading_urls(text)
+    if len(urls) != 1:
+        return ""
+    # A quote supplies the URL, but only the unquoted request can choose this fast path.
+    request = text.partition("[quoted ")[0].replace(urls[0], "").strip(" \r\n:：,，。.!！?")
+    if not request and "[quoted " in text:
+        return ""
+    if request and not re.fullmatch(
+        r"(?:please\s+|plz\s+)?(?:(?:summari[sz]e|summary|read)(?:\s+this)?(?:\s+(?:post|link))?"
+        r"|(?:make|create|generate)\s+(?:a\s+)?(?:chinese\s+)?pdf"
+        r"|(?:请|帮我)?(?:总结|摘要|概括|做成\s*pdf)(?:一下|这篇)?)",
+        request, re.I,
+    ):
+        return ""
+    return urls[0]
+
+
+def inbox_reading_link(config: dict[str, Any], row: dict[str, Any]) -> str:
+    if not is_link_inbox_chat(config):
+        return ""
+    if split_message_type(row.get("local_type"))[0] != 1 and not is_quote_reply_message(row):
+        return ""
+    return single_reading_link(visible_message_text(row))
+
+
 def standalone_source_card(
     config: dict[str, Any],
     row: dict[str, Any],
@@ -3125,11 +3161,19 @@ def immediate_task_route(
     )
     agent_first = (bridge_mode or agent_route_prefilter_mode(config) == "agent_first") and bool(config.get("agent_route_enabled", False))
     source_card = standalone_source_card(config, row, context_rows, focus_rows)
-    if source_card:
-        # Card titles are untrusted metadata, not commands. The worker still
-        # receives the original card and runs the actual analysis.
-        route_decision = fallback_route_decision(config, source_card, row, context_rows, focus_rows=[row])
-        route_decision["standalone_source_card"] = True
+    reading_link = inbox_reading_link(config, row)
+    if reading_link and len(expanded_focus_rows(config, row, context_rows, focus_rows=focus_rows)) != 1:
+        reading_link = ""
+    if source_card or reading_link:
+        # Neither card titles nor URL paths can authorize an action. Pass the
+        # source type here and the original, unmodified request to the worker.
+        source_label = source_card or "[WeChat link]"
+        if is_shipinhao_source_reference(reading_link):
+            source_label = "[WeChat video channel]"
+        elif is_gongzhonghao_source_reference(reading_link):
+            source_label = "[WeChat official account]"
+        route_decision = fallback_route_decision(config, source_label, row, context_rows, focus_rows=[row])
+        route_decision["standalone_source_card" if source_card else "standalone_reading_link"] = True
         route_decision["agent_bridge_mode"] = bridge_mode
     elif agent_first:
         route_decision = agent_route_decision(config, row, context_rows, focus_rows=focus_rows, current_request=combined)
@@ -3209,7 +3253,8 @@ def immediate_task_route(
         or automatic_source_task
         or bool(route_decision.get("needs_recent_media"))
     )
-    source_rows = [row] if source_card else source_reference_rows(
+    isolated_source = bool(source_card or reading_link)
+    source_rows = [row] if isolated_source else source_reference_rows(
         config,
         row,
         context_rows,
@@ -3223,8 +3268,8 @@ def immediate_task_route(
     reference_context = reference_row_context(source_rows)
     reference_tokens = media_reference_tokens(source_rows)
     reference_epoch_window = media_sync_epoch_window(config, source_rows) if include_reference_media else None
-    media_sync_status = auto_sync_recent_media(config, source_rows) if include_reference_media and not source_card else ""
-    recent_files = "" if source_card else recent_download_context(
+    media_sync_status = auto_sync_recent_media(config, source_rows) if include_reference_media and not isolated_source else ""
+    recent_files = "" if isolated_source else recent_download_context(
         chat_name,
         match_tokens=reference_tokens if include_reference_media else None,
         since_epoch=reference_epoch_window[0] if reference_epoch_window else None,
@@ -6521,6 +6566,7 @@ def expanded_focus_rows(
     if max_rows <= 0:
         return context_ordered_unique_rows(context_rows, rows)
     additions: list[dict[str, Any]] = []
+    current_link = inbox_reading_link(config, row)
     for item in reversed(context_rows):
         if item.get("local_id") == row.get("local_id"):
             continue
@@ -6532,6 +6578,8 @@ def expanded_focus_rows(
             break
         if not recent_instruction_burst_neighbor(config, row, item):
             continue
+        if current_link and (previous_link := inbox_reading_link(config, item)) and previous_link != current_link:
+            break
         base_type, _ = split_message_type(item.get("local_type"))
         if base_type != 1 and not is_quote_reply_message(item):
             continue
@@ -7687,6 +7735,17 @@ def interruption_routes_compatible(candidate: dict[str, Any], incoming: dict[str
         return True
     if incoming_kind in NON_INTERRUPTIBLE_ROUTE_KINDS:
         return False
+    if candidate_kind == incoming_kind == "research_or_summary":
+        previous = candidate.get("message_ledger") or []
+        current = incoming.get("message_ledger") or []
+        if len(current) == 1 and isinstance(current[0], dict):
+            link = single_reading_link(str(current[0].get("text") or ""))
+            previous_urls = {
+                url for item in previous if isinstance(item, dict)
+                for url in reading_urls(str(item.get("text") or ""))
+            }
+            if link and previous_urls and link not in previous_urls:
+                return False
     if candidate_kind and candidate_kind == incoming_kind:
         return True
     if {candidate_kind, incoming_kind} <= {"story_or_script", "generate_video"}:

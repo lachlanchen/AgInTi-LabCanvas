@@ -362,6 +362,59 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
             ["srv-42"],
         )
 
+    def test_quoted_pdf_and_independent_reading_link_survive_same_poll(self) -> None:
+        queue = Path(self._tmpdir.name) / "read-burst.jsonl"
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg.update(worker_queue=str(queue), agent_bridge_mode=True, agent_route_enabled=True)
+        rows = [
+            self.row(
+                "<msg><appmsg><type>57</type><title>Make a pdf</title>"
+                "<refermsg><type>1</type><displayname>A</displayname>"
+                "<content>https://example.org/post/123 all images</content>"
+                "</refermsg></appmsg></msg>",
+                local_type=(57 << 32) | 49, local_id=41, server_id="41", create_time=100,
+            ),
+            self.row("https://example.org/post/12 summary this", local_id=42, server_id="42", create_time=101),
+        ]
+        with (
+            mock.patch.object(direct_chatops, "read_new_messages", side_effect=[rows, []]),
+            mock.patch.object(direct_chatops, "read_recent_history", side_effect=[rows[:1], rows]),
+            mock.patch.object(direct_chatops, "read_inflight_messages", side_effect=[[], rows[1:]]),
+            mock.patch.object(direct_chatops, "sync_row_to_mirror"),
+            mock.patch.object(direct_chatops, "agent_route_decision", side_effect=AssertionError),
+            mock.patch.object(direct_chatops, "auto_sync_recent_media", side_effect=AssertionError),
+        ):
+            first = direct_chatops.run_once(cfg, {"last_local_id": 40}, send=False, no_decrypt=True)
+            self.assertEqual(direct_chatops.inflight_local_ids(first["state"]), [42])
+            direct_chatops.run_once(cfg, first["state"], send=False, no_decrypt=True)
+        tasks = direct_chatops.read_worker_queue_tasks(queue)
+        self.assertEqual([t["source"]["local_id"] for t in tasks], [41, 42])
+        for task in tasks:
+            self.assertEqual(len(task["message_ledger"]), 1)
+            self.assertFalse(task["route_decision"]["public_publish_allowed"])
+        self.assertNotIn("local_id=41", tasks[1]["request"])
+        self.assertFalse(direct_chatops.interruption_routes_compatible(*tasks))
+
+    def test_reading_link_preserves_same_source_and_explicit_followups(self) -> None:
+        route = {"route_kind": "research_or_summary"}
+        prior = {"id": "first", "route_decision": route, "message_ledger": [{"text": "https://example.org/a"}]}
+        for text in ("https://example.org/a summary", "make it shorter", "compare with https://example.org/b"):
+            update = {"route_decision": route, "message_ledger": [{"text": text}]}
+            self.assertTrue(direct_chatops.interruption_routes_compatible(prior, update))
+        update = {"route_decision": dict(route, active_task_relation="interrupt", active_task_id="first"),
+                  "message_ledger": [{"text": "https://example.org/b"}]}
+        self.assertTrue(direct_chatops.interruption_routes_compatible(prior, update))
+
+    def test_inbox_link_path_is_not_a_publish_instruction(self) -> None:
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg.update(agent_bridge_mode=True, agent_route_enabled=True, public_video_publication_enabled=True)
+        row = self.row("https://example.org/how-to-publish-video")
+        with mock.patch.object(direct_chatops, "agent_route_decision", side_effect=AssertionError):
+            route = direct_chatops.immediate_task_route(cfg, row, [row], focus_rows=[row])
+        self.assertEqual(route["route_decision"]["route_kind"], "research_or_summary")
+        self.assertFalse(route["route_decision"]["public_publish_allowed"])
+        self.assertIn(row["content"], route["task"])
+
     def test_independent_shares_survive_restart_and_stay_separate(self) -> None:
         queue = Path(self._tmpdir.name) / "card-burst.jsonl"
         cfg = self.backend_chat_config("Shares", "web_clip_inbox")
