@@ -854,6 +854,12 @@ and should be refused or redirected to a manual consented path.
 
 ## Channels Recovery Readiness
 
+When a Channels task reports `yuanbao_login_required`, check the downloader
+separately from WeChat. A successful native link lookup and a failed download
+can occur on the same card. A `source-blocked-notice-sent` event confirms
+delivery of an explanation only. Check the verified media and outbound file
+receipts before reporting a completed video request.
+
 For visible-card misses and slow native-player startup, follow
 [cover and player recovery](../../../references/wechat-channels-cover-and-player-recovery-2026-11-01.md).
 Keep exact-card covers available before the GUI scan and inspect retrieval

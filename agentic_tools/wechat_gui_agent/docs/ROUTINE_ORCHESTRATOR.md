@@ -131,6 +131,9 @@ Current routines:
 - `labcanvas_cad_pcb`: CAD, PCB, OpenSCAD, KiCad, Blender, renders, Gerbers,
   STEP/STL, and device design.
 - `file_intake`: bare WeChat file or image upload with no explicit instruction.
+  A standalone image goes directly to the worker: the text router only sees
+  metadata and cannot complete a visual request. An image accompanied by
+  instructions keeps the normal contextual routing path.
   It syncs/saves the exact source, copies it into the task artifact directory,
   records metadata/checksum, reads raster images semantically, and safely
   extracts ZIP/Word/PDF/text content. Readable documents pass an

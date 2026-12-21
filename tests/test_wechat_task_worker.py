@@ -4949,6 +4949,50 @@ stderr: noisy internal trace
             "share_link_recovered",
         )
 
+    def test_login_blocked_channels_retry_preserves_only_verified_same_card(self) -> None:
+        worker = load_worker()
+        link = "https://weixin.qq.com/sph/ExactLectureClip"
+        card = "<finderFeed><objectId>12345</objectId><desc>Takeaway</desc></finderFeed>"
+        profile = {"object_id": "12345", "title": "Takeaway"}
+        proof = {"source_chat": "Shares", "visual_identity_verified": True, "status": "share_link_recovered"}
+        failed = {
+            "status": "failed", "failure_stage": "share_resolver", "error_code": "yuanbao_login_required",
+            "profile": dict(profile, share_url=link), "native_share_link_recovery": proof,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            task = {"id": "card-retry", "chat": "Shares", "artifact_dir": tmp}
+            out = Path(tmp) / "shipinhao_media_transcript"
+            worker.write_shipinhao_media_transcript_manifest(out, failed)
+            path = out / "exact-source-card.txt"
+            original = f"{card}\n{link}\n"
+            path.write_text(original, encoding="utf-8")
+            retain = worker.retained_shipinhao_link
+            self.assertIsNone(retain(dict(task, chat="Elsewhere"), profile, card, out))
+            self.assertIsNone(retain(task, dict(profile, object_id="98765"), card, out))
+            self.assertIsNone(retain(task, profile, "changed", out))
+            with mock.patch.object(worker, "recalled_source_evidence", return_value={"local_id": 5}):
+                self.assertIsNone(retain(task, profile, card, out))
+            path.write_text(original.replace("ExactLectureClip", "DifferentClip"), encoding="utf-8")
+            self.assertIsNone(retain(task, profile, card, out))
+            path.write_text(original, encoding="utf-8")
+            with (
+                mock.patch.object(worker, "shipinhao_profile_for_task", return_value=profile),
+                mock.patch.object(worker, "shipinhao_source_text_for_task", return_value=card),
+                mock.patch.object(worker, "discover_verified_shipinhao_capture", return_value=None),
+                mock.patch.object(worker, "run_automatic_shipinhao_gui_capture", side_effect=AssertionError),
+                mock.patch.object(worker, "run_shipinhao_media_transcriber", return_value=failed.copy()) as run,
+            ):
+                result = worker.prepare_shipinhao_media_transcript_preflight(task, Path(tmp))
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--recovered-share-url") + 1], link)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertTrue(result["reused_verified_share_link"])
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["audio_evidence_status"], "media_unavailable_not_silent")
+            self.assertIn("Yuanbao", result["agent_next_action"])
+            self.assertEqual(retain(task, profile, card, out), (link, proof))
+
     def test_automatic_shipinhao_capture_passes_card_duration(self) -> None:
         worker = load_worker()
         task = {"chat": "鏈接"}

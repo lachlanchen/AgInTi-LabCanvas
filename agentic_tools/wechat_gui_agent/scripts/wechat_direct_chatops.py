@@ -3162,9 +3162,18 @@ def immediate_task_route(
     agent_first = (bridge_mode or agent_route_prefilter_mode(config) == "agent_first") and bool(config.get("agent_route_enabled", False))
     source_card = standalone_source_card(config, row, context_rows, focus_rows)
     reading_link = inbox_reading_link(config, row)
-    if reading_link and len(expanded_focus_rows(config, row, context_rows, focus_rows=focus_rows)) != 1:
+    bare_image = is_bare_image_intake_request(row, combined)
+    if (reading_link or bare_image) and len(
+        expanded_focus_rows(config, row, context_rows, focus_rows=focus_rows)
+    ) != 1:
         reading_link = ""
-    if source_card or reading_link:
+        bare_image = False
+    if bare_image:
+        # The router sees attachment metadata, not the pixels. Only the worker
+        # can resolve and inspect this exact upload before answering.
+        route_decision = fallback_route_decision(config, "[WeChat image]", row, context_rows, focus_rows=[row])
+        route_decision["agent_bridge_mode"] = bridge_mode
+    elif source_card or reading_link:
         # Neither card titles nor URL paths can authorize an action. Pass the
         # source type here and the original, unmodified request to the worker.
         source_label = source_card or "[WeChat link]"
@@ -3253,7 +3262,7 @@ def immediate_task_route(
         or automatic_source_task
         or bool(route_decision.get("needs_recent_media"))
     )
-    isolated_source = bool(source_card or reading_link)
+    isolated_source = bool(source_card or reading_link or bare_image)
     source_rows = [row] if isolated_source else source_reference_rows(
         config,
         row,
@@ -3285,7 +3294,7 @@ def immediate_task_route(
     career_context = career_strategy_context_bundle(config) if route_kind == "career_strategy" else ""
     route_json = json.dumps(route_decision, ensure_ascii=False, indent=2, sort_keys=True)
     request_text = current_request or attachment_request_text(row)
-    if link_inbox_summary_task:
+    if link_inbox_summary_task and not bare_image:
         request_text = f"{request_text}\n\n{link_inbox_summary_instruction(row)}"
     elif automatic_source_task:
         request_text = f"{request_text}\n\n{automatic_wechat_source_instruction(row, combined)}"

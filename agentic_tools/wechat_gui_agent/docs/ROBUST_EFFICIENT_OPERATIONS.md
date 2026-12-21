@@ -2092,6 +2092,16 @@ launcher, so Xvfb and x11vnc cannot inherit and retain the lock after startup.
 
 ## Recovery Playbooks
 
+### Channels download blocked after link recovery
+
+Check the task's private `shipinhao_media_transcript/manifest.json`. If the
+download requires Yuanbao sign-in, keep the original task, manifest and
+`exact-source-card.txt` together. Do not ask for the card again or restart
+WeChat. After sign-in, retry the original task, not the whole queue. The
+worker checks the source chat, card identity, native selection evidence and
+exact text/link pair before using the retained link. Check for recall or
+prior delivery before retrying. Do not copy links into logs or other chats.
+
 ### ProteinStructure and AlphaFold
 
 Protein-structure requests are agent-owned worker tasks. The transport ACKs and

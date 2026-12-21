@@ -2607,6 +2607,32 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
         self.assertIn("source-scoped file intake", route["task"])
         self.assertIn("safely inspect ZIP/Word/PDF/text content", route["task"])
 
+    def test_single_image_never_finishes_in_text_only_router(self) -> None:
+        cfg = self.backend_chat_config("Shares", "web_clip_inbox")
+        cfg.update(agent_bridge_mode=True, agent_route_enabled=True, respond_to_attachments=True)
+        image = self.row('<msg><img length="40000" /></msg>', local_type=3, local_id=71, server_id="71")
+        with (
+            mock.patch.object(direct_chatops, "agent_route_decision", side_effect=AssertionError),
+            mock.patch.object(direct_chatops, "auto_sync_recent_media", side_effect=AssertionError),
+        ):
+            route = direct_chatops.immediate_task_route(cfg, image, [image], focus_rows=[image])
+        self.assertEqual(route["route_decision"]["route_kind"], "file_intake")
+        self.assertTrue(route["route_decision"]["worker_needed"])
+        self.assertIn("local_id=71", route["task"])
+        self.assertFalse(route.get("reply"))
+        self.assertNotIn("Link/read-later inbox source received", route["task"])
+        request = self.row("Translate the text on this image", local_id=72, server_id="72")
+        with (
+            mock.patch.object(direct_chatops, "agent_route_decision", return_value={
+                "route_kind": "other_worker", "worker_needed": True,
+            }) as router,
+            mock.patch.object(direct_chatops, "auto_sync_recent_media", return_value=""),
+            mock.patch.object(direct_chatops, "recent_download_context", return_value=""),
+        ):
+            route = direct_chatops.immediate_task_route(cfg, request, [image, request], focus_rows=[image, request])
+        router.assert_called_once()
+        self.assertIn(request["content"], route["task"])
+
     def test_bare_image_upload_routes_to_lightweight_intake(self) -> None:
         config = self.backend_chat_config("🍓我的设备", "personal_organizer")
         config.update(

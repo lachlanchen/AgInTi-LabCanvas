@@ -1952,6 +1952,35 @@ class WeChatGuiSendTests(unittest.TestCase):
 
         self.assertTrue(process.terminated)
 
+    def test_message_clipboard_waits_for_selection_and_pastes_only_once(self):
+        module = load_wechat_gui_send()
+        expected = "第一行\nSecond line"
+        for reads, pasted in ((["old", expected], True), (["old"] * 5, False)):
+            with self.subTest(pasted=pasted):
+                values = iter(reads)
+                keys = []
+                def fake_run(command, **kwargs):
+                    if command[0] == "xdotool":
+                        keys.append(command[-1])
+                        return subprocess.CompletedProcess(command, 0, "", "")
+                    return subprocess.CompletedProcess(command, 0, next(values), "")
+
+                with mock.patch.object(module.subprocess, "Popen") as popen, \
+                     mock.patch.object(module, "run", side_effect=fake_run), \
+                     mock.patch.object(module.time, "sleep"), \
+                     mock.patch.object(module, "read_composer_text", return_value=expected) as readback:
+                    popen.return_value.poll.return_value = None
+                    if pasted:
+                        module.paste_verified_message({}, expected)
+                        readback.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "WECHAT_COMPOSE_VERIFY_FAILED"):
+                            module.paste_verified_message({}, expected)
+                        readback.assert_not_called()
+                    self.assertEqual(keys, ["ctrl+v"] if pasted else [])
+                    self.assertNotIn("-loops", popen.call_args.args[0])
+                    popen.return_value.terminate.assert_called_once()
+
     def test_verify_composer_text_reads_exact_message_back(self):
         module = load_wechat_gui_send()
         expected = "第一行\n研究室（けんきゅうしつ）"
@@ -2030,8 +2059,7 @@ class WeChatGuiSendTests(unittest.TestCase):
                  mock.patch.object(module, "open_target", return_value={"ok": True}), \
                  mock.patch.object(module, "focus"), \
                  mock.patch.object(module, "clear_composer"), \
-                 mock.patch.object(module, "paste_text"), \
-                 mock.patch.object(module, "verify_composer_text"), \
+                 mock.patch.object(module, "paste_verified_message"), \
                  mock.patch.object(module, "same_screenshot", return_value=False), \
                  mock.patch.object(module, "prepare_receipt", return_value={"after": {}}), \
                  mock.patch.object(module, "key") as key, \

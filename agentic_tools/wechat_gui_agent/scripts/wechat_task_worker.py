@@ -1820,7 +1820,7 @@ def process_one(queue: Path, chat: str, *, send: bool, send_targets: Path = DEFA
             else "worker-failed-feedback-not-sent"
         )
     elif task.get("status") == "source_blocked":
-        event_status = "sent" if send_now else "source-blocked"
+        event_status = "source-blocked-notice-sent" if send_now else "source-blocked"
     elif result_is_no_reply(result):
         event_status = "done-no-reply"
     elif result["confirmation"]:
@@ -14217,6 +14217,42 @@ def verified_shipinhao_delivery_result_complete(
     return bool(required and required.issubset(delivered))
 
 
+def retained_shipinhao_link(
+    task: dict[str, Any], profile: dict[str, Any], source_text: str, output_dir: Path,
+) -> tuple[str, dict[str, Any]] | None:
+    """Resume a login-blocked card only from this task's verified native selection."""
+    if not task.get("chat") or not profile.get("object_id") or profile.get("share_url"):
+        return None
+    manifest = output_dir / "manifest.json"
+    source = output_dir / "exact-source-card.txt"
+    if (output_dir.is_symlink() or manifest.is_symlink() or source.is_symlink()
+            or output_dir.resolve() != worker_artifact_dir(task).resolve() / "shipinhao_media_transcript"):
+        return None
+    try:
+        prior = json.loads(manifest.read_text(encoding="utf-8"))
+        saved = source.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(prior, dict) or prior.get("error_code") != "yuanbao_login_required":
+        return None
+    proof = prior.get("native_share_link_recovery")
+    previous = prior.get("profile")
+    if not isinstance(proof, dict) or not isinstance(previous, dict):
+        return None
+    links = extract_sph_share_urls(saved)
+    if (
+        proof.get("status") != "share_link_recovered"
+        or proof.get("visual_identity_verified") is not True
+        or proof.get("source_chat") != task["chat"]
+        or previous.get("object_id") != profile["object_id"]
+        or len(links) != 1 or links[0] != previous.get("share_url")
+        or saved != f"{source_text}\n{links[0]}\n"
+        or recalled_source_evidence(task)
+    ):
+        return None
+    return links[0], proof
+
+
 def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_dir: Path) -> dict[str, Any]:
     output_dir = artifact_dir / "shipinhao_media_transcript"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -14234,8 +14270,10 @@ def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_
         return finalize_shipinhao_media_transcript_preflight(output_dir, result)
 
     source_path = output_dir / "exact-source-card.txt"
-    source_path.write_text(source_text, encoding="utf-8")
-    source_path.chmod(0o600)
+    retained = retained_shipinhao_link(task, profile, source_text, output_dir)
+    if not retained:
+        source_path.write_text(source_text, encoding="utf-8")
+        source_path.chmod(0o600)
     command = [
         shipinhao_transcribe_python(),
         str(SHIPINHAO_MEDIA_TRANSCRIBE_SCRIPT),
@@ -14249,12 +14287,14 @@ def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_
     capture_manifest = discover_verified_shipinhao_capture(profile)
     if capture_manifest:
         command.extend(["--capture-manifest", str(capture_manifest)])
+    elif retained:
+        command.extend(["--recovered-share-url", retained[0]])
     command.append("--json")
     timeout = max(60, int_or_none(os.environ.get("WECHAT_SHIPINHAO_PIPELINE_TIMEOUT_SECONDS")) or 2100)
-    if profile.get("media_urls") or profile.get("cover_urls") or profile.get("share_url") or capture_manifest:
+    if retained or profile.get("media_urls") or profile.get("cover_urls") or profile.get("share_url") or capture_manifest:
         # Try exact media and the native share link before expensive mirror search.
         initial_command = command
-        if (not capture_manifest and not profile.get("share_url")
+        if (not retained and not capture_manifest and not profile.get("share_url")
                 and native_shipinhao_capture_needed({"status": "no_media_url"}, profile)):
             initial_command = command[:-1] + ["--no-public-mirror-recovery", "--json"]
         result = run_shipinhao_media_transcriber(initial_command, output_dir=output_dir, timeout=timeout, profile=public_profile)
@@ -14272,6 +14312,9 @@ def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_
     if capture_manifest:
         result["capture_manifest"] = str(capture_manifest)
         write_shipinhao_media_transcript_manifest(output_dir, result)
+    elif retained:
+        result["native_share_link_recovery"] = retained[1]
+        result["reused_verified_share_link"] = True
     elif native_shipinhao_capture_needed(result, profile):
         capture_result = run_automatic_shipinhao_gui_capture(task, profile)
         capture_manifest = discover_verified_shipinhao_capture(profile)
@@ -14343,6 +14386,12 @@ def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_
                 )
         result["capture_tool"] = str(SHIPINHAO_GUI_AUDIO_CAPTURE_SCRIPT)
         write_shipinhao_media_transcript_manifest(output_dir, result)
+    if result.get("error_code") == "yuanbao_login_required" and result.get("native_share_link_recovery"):
+        result["agent_next_action"] = (
+            "The native share link was recovered. The separate Yuanbao downloader requires login. "
+            "Do not repeat the GUI lookup, ask for a resend, or describe this as a WeChat logout, "
+            "invalid card, or silent video. Distinguish the caption from audio or video evidence."
+        )
     result["source_text_file"] = str(source_path)
     finalized = finalize_shipinhao_media_transcript_preflight(output_dir, result)
     return promote_shipinhao_download_for_delivery(task, output_dir, finalized)

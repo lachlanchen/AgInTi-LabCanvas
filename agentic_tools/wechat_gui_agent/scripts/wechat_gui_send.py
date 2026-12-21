@@ -8,6 +8,7 @@ uses the visible GUI, and stores screenshots for review.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,7 +24,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 import unicodedata
 import uuid
 
@@ -516,8 +517,7 @@ def send_one(
     focus(env, compose_window)
 
     clear_composer(env, compose_window, pause)
-    paste_text(env, message)
-    verify_composer_text(env, message)
+    paste_verified_message(env, message)
     time.sleep(pause)
     composed_path = out_dir / f"{shot_prefix}-composed.png"
     screenshot(env, composed_path)
@@ -846,6 +846,29 @@ def wait_for_wechat_focus_after_picker(
     )
 
 
+@contextmanager
+def clipboard_owner(env: dict[str, str], text: str) -> Iterator[None]:
+    """Serve repeated X selection reads until the target has processed Paste."""
+    proc = subprocess.Popen(
+        ["xclip", "-selection", "clipboard", "-quiet"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, text=True, env=env,
+    )
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(text)
+        proc.stdin.close()
+        yield
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1)
+
+
 def paste_path_into_file_chooser(
     env: dict[str, str],
     path: Path,
@@ -864,15 +887,7 @@ def paste_path_into_file_chooser(
     native_qt = "wechat" in chooser.window_class.casefold().split()
     hotkey(env, "alt+n" if native_qt else "ctrl+l")
     time.sleep(0.2)
-    proc = subprocess.Popen(
-        ["xclip", "-selection", "clipboard", "-quiet"],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, text=True, env=env,
-    )
-    try:
-        assert proc.stdin is not None
-        proc.stdin.write(str(path))
-        proc.stdin.close()
+    with clipboard_owner(env, str(path)):
         time.sleep(0.2)
         if active_window_identity(env) != chooser:
             raise RuntimeError("WECHAT_FILE_CHOOSER_FOCUS_CHANGED: refusing to paste a local path")
@@ -884,14 +899,6 @@ def paste_path_into_file_chooser(
         if active_window_identity(env) != chooser:
             raise RuntimeError("WECHAT_FILE_CHOOSER_FOCUS_CHANGED: refusing to select a file")
         key(env, "Return")
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=1)
 
 
 def raise_if_wechat_locked(
@@ -2562,6 +2569,22 @@ def paste_text(env: dict[str, str], text: str) -> None:
         raise RuntimeError(f"xclip failed to set clipboard: {(stderr or stdout).strip()}")
 
 
+def paste_verified_message(env: dict[str, str], message: str) -> None:
+    # A clipboard monitor may consume a one-read selection before WeChat.
+    # Paste once only; a fresh marker and exact readback still gate Return.
+    with clipboard_owner(env, message):
+        for _ in range(5):
+            time.sleep(0.1)
+            selection = run(["xclip", "-selection", "clipboard", "-o"], env=env, check=False)
+            if selection.returncode == 0 and selection.stdout == message:
+                break
+        else:
+            raise RuntimeError("WECHAT_COMPOSE_VERIFY_FAILED: clipboard not ready before paste")
+        run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], env=env)
+        time.sleep(0.35)
+        verify_composer_text(env, message)
+
+
 def verify_composer_text(env: dict[str, str], expected: str) -> None:
     """Read the focused composer back through the clipboard before sending."""
     copied = read_composer_text(env)
@@ -2576,13 +2599,7 @@ def read_composer_text(env: dict[str, str]) -> str:
     # Ctrl+C on an empty/unresponsive composer leaves the old clipboard intact.
     # Own it with a fresh nonce first so the earlier pasted message cannot pass.
     marker = "labcanvas-clipboard-probe-" + uuid.uuid4().hex
-    proc = subprocess.Popen(["xclip", "-selection", "clipboard", "-quiet"],
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, text=True, env=env)
-    try:
-        assert proc.stdin is not None
-        proc.stdin.write(marker)
-        proc.stdin.close()
+    with clipboard_owner(env, marker):
         time.sleep(0.15)
         if run(["xclip", "-selection", "clipboard", "-o"], env=env).stdout != marker:
             raise RuntimeError("WECHAT_COMPOSE_VERIFY_FAILED: clipboard verification probe unavailable")
@@ -2599,14 +2616,6 @@ def read_composer_text(env: dict[str, str]) -> str:
         if copied == marker:
             raise RuntimeError("WECHAT_COMPOSE_VERIFY_FAILED: WeChat did not copy text from its composer")
         return copied
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=1)
 
 
 def normalize_composer_text(value: str) -> str:
