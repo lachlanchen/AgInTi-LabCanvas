@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,45 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/labcanvas_storage_guard.
 spec = importlib.util.spec_from_file_location("labcanvas_storage_guard_test", SCRIPT)
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
+
+spec = importlib.util.spec_from_file_location("ledger_check", SCRIPT.with_name("labcanvas_ledger_check.py"))
+ledger = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ledger)
+
+
+class LedgerSnapshotTests(unittest.TestCase):
+    def test_queue_snapshot_requires_distinct_task_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            queue.with_suffix(".jsonl.lock").touch()
+            copy = Path(tmp) / "snapshot.jsonl"
+            row = json.dumps({"id": "1", "status": "done"}) + "\n"
+            queue.write_text(row)
+            self.assertEqual(ledger.snapshot_queue(queue, copy), 1)
+            self.assertEqual(copy.read_bytes(), queue.read_bytes())
+            for invalid in ("", row * 2, row + "{}", row + "{"):
+                queue.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    ledger.snapshot_queue(queue, copy)
+                self.assertEqual(queue.read_text(), invalid)
+
+    def test_snapshot_includes_committed_wal_but_rejects_empty_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "db.sqlite"
+            dest = Path(tmp) / "snapshot.sqlite"
+            source.touch()
+            with self.assertRaises(ValueError):
+                ledger.snapshot_db(source, dest)
+            db = sqlite3.connect(source)
+            self.addCleanup(db.close)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE receipts(id INTEGER)")
+            db.execute("INSERT INTO receipts VALUES (42)")
+            db.commit()
+            ledger.snapshot_db(source, dest)
+            copy = sqlite3.connect(dest)
+            self.addCleanup(copy.close)
+            self.assertEqual(copy.execute("SELECT id FROM receipts").fetchall(), [(42,)])
 
 
 class StorageGuardTests(unittest.TestCase):

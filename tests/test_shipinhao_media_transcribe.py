@@ -41,6 +41,43 @@ def card_xml(url: str = "http://wxapp.tc.qq.com/video?id=exact-token") -> str:
 
 
 class ShipinhaoMediaTranscribeTests(unittest.TestCase):
+    def test_repeated_card_reuses_only_matching_original_without_login_or_search(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            identity = "14712921966547245212"
+            folder = root / "cache" / identity
+            folder.mkdir(parents=True)
+            media = folder / "source.mp4"
+            media.write_bytes(b"original")
+            transcript = folder / "transcript-turbo.json"
+            record = {"object_id": identity, "model": "turbo", "text": "Verified words",
+                      "media_sha256": module.sha256_file(media), "input_kind": "exact_sph_share_link",
+                      "content_identity_verified": True, "author": "Creator"}
+            transcript.write_text(json.dumps(record))
+            with (
+                mock.patch.object(module, "resolve_whisper_model", return_value="turbo"),
+                mock.patch.object(module, "resolve_sph_share_profile") as resolve,
+                mock.patch.object(module, "cache_card_cover", return_value=None),
+                mock.patch.object(module, "recover_public_mirror") as search,
+                mock.patch.object(module, "probe_media", return_value={"video_stream_count": 1}),
+            ):
+                for link in ("", "https://weixin.qq.com/sph/test1234"):
+                    result = module.run_pipeline(card_xml(""), root / "out", cache_root=root / "cache",
+                                                 recovered_share_url=link, public_mirror_recovery=False)
+                    self.assertEqual(result["status"], "cached")
+                    self.assertTrue(result["verified_cached_original"])
+                    self.assertEqual(Path(result["media_path"]), media)
+                for mismatch in ({"object_id": "other"}, {"author": "Other"}, {"media_sha256": "wrong"},
+                                 {"content_identity_verified": False}, {"media_filename": "../source.mp4"}):
+                    transcript.write_text(json.dumps({**record, **mismatch}))
+                    result = module.run_pipeline(card_xml(""), root / "out", cache_root=root / "cache",
+                                                 public_mirror_recovery=False)
+                    self.assertEqual(result["status"], "no_media_url")
+                    self.assertNotIn("media_path", result)
+                resolve.assert_not_called()
+                search.assert_not_called()
+
     def test_native_recovery_has_cover_even_when_public_search_is_disabled(self) -> None:
         module = load_module()
         for source in (card_xml(), card_xml("")):

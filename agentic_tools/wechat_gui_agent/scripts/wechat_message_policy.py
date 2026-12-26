@@ -27,6 +27,51 @@ IN_FLIGHT_OUTBOUND_FILE_WINDOW_SECONDS = 600
 TRANSCODED_VIDEO_ECHO_WINDOW_SECONDS = 120
 
 
+def reading_urls(text: str) -> list[str]:
+    return [url.rstrip(".,，。)") for url in re.findall(r"""https?://[^\s<>"'\]]+""", text, re.I)]
+
+
+def single_reading_link(text: str) -> str:
+    """A single self-contained reading request, not a new instruction about ongoing work."""
+    urls = reading_urls(text)
+    if len(urls) != 1:
+        return ""
+    # A quote supplies the URL, but only the unquoted request can choose this fast path.
+    request = text.partition("[quoted ")[0].replace(urls[0], "").strip(" \r\n:：,，。.!！?")
+    if not request and "[quoted " in text:
+        return ""
+    if request and not re.fullmatch(
+        r"(?:please\s+|plz\s+)?(?:(?:summari[sz]e|summary|read)(?:\s+this)?(?:\s+(?:post|link))?"
+        r"|(?:make|create|generate)\s+(?:a\s+)?(?:chinese\s+)?pdf"
+        r"|(?:请|帮我)?(?:总结|摘要|概括|做成\s*pdf)(?:一下|这篇)?)",
+        request, re.I,
+    ):
+        return ""
+    return urls[0]
+
+
+def independent_inbox_source(previous: dict, incoming: dict) -> bool:
+    """Keep intake and the worker queue's second merge pass in agreement."""
+    route = incoming.get("route_decision") or {}
+    if not isinstance(route, dict):
+        return False
+    if route.get("standalone_source_card"):
+        return True
+    if route.get("route_kind") != "research_or_summary":
+        return False
+    current = incoming.get("message_ledger") or []
+    if not isinstance(current, list) or len(current) != 1 or not isinstance(current[0], dict):
+        return bool(route.get("standalone_reading_link"))
+    link = single_reading_link(str(current[0].get("text") or ""))
+    if not link:
+        return False
+    previous_urls = {
+        url for item in previous.get("message_ledger") or [] if isinstance(item, dict)
+        for url in reading_urls(str(item.get("text") or ""))
+    }
+    return link not in previous_urls and bool(previous_urls or route.get("standalone_reading_link"))
+
+
 def normalize_transport_text(text: str) -> str:
     """Normalize text for comparing a sent message with its WeChat DB echo."""
     value = unicodedata.normalize("NFKC", str(text or ""))

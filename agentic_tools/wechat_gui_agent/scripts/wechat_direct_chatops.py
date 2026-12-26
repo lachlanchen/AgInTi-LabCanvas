@@ -36,6 +36,9 @@ from agenticapp.backends import model_policy_for_effort
 from wechat_memory import organize_messages
 from wechat_source_knowledge import DEFAULT_DB as DEFAULT_SOURCE_KNOWLEDGE_DB, knowledge_context
 from wechat_message_policy import (
+    independent_inbox_source,
+    reading_urls,
+    single_reading_link,
     has_explicit_video_generation_intent,
     is_no_reply_control,
     recorded_android_outbound_echo,
@@ -495,6 +498,40 @@ def refresh_decrypted_store() -> None:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
 
 
+def archive_outage_history(
+    config: dict[str, Any], state: dict[str, Any], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep stale catch-up messages as context, not new commands or pending sends."""
+    # The mirror can catch up several polls after the monitor restarts. Freeze
+    # the boundary at recovery, never slide it forward on healthy polls.
+    window = int(config.get("outage_history_seconds", 12 * 60 * 60))
+    if window <= 0:
+        return rows
+    try:
+        last = datetime.fromisoformat(str(state.get("last_loop_at"))).timestamp()
+    except (ValueError, OverflowError, OSError):
+        last = None
+    if last is not None:
+        boundary = int(time.time()) - window
+        if last < boundary:
+            state["outage_history_before"] = boundary
+    cutoff = int(state.get("outage_history_before") or 0)
+    if not cutoff:
+        return rows
+    history = []
+    current = []
+    for row in rows:
+        if 0 < int(row.get("create_time") or 0) < cutoff:
+            sync_row_to_mirror(config, {**row, "history_only": "outage_recovery"})
+            history.append(row)
+        else:
+            current.append(row)
+    if history:
+        advance_message_db_cursors(state, history)
+        state["outage_history_count"] = int(state.get("outage_history_count") or 0) + len(history)
+    return current
+
+
 def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_decrypt: bool) -> dict[str, Any]:
     loop_started = time.monotonic()
     metrics: dict[str, float | int | str] = {"started_at": datetime.now().isoformat(timespec="seconds")}
@@ -514,6 +551,11 @@ def run_once(config: dict[str, Any], state: dict[str, Any], *, send: bool, no_de
         fresh_rows = [row for row in fresh_rows if int(row.get("local_id") or 0) in replay_local_ids]
         metrics["force_replay_requested"] = len(replay_local_ids)
         metrics["force_replay_found"] = len(fresh_rows)
+    else:
+        count = len(fresh_rows)
+        fresh_rows = archive_outage_history(config, state, fresh_rows)
+        if len(fresh_rows) < count:
+            metrics["outage_history_only"] = count - len(fresh_rows)
     metrics["read_ms"] = elapsed_ms(started)
     new_rows = merge_message_rows(inflight_rows, pending_voice_rows, fresh_rows)
     if new_rows:
@@ -3067,29 +3109,6 @@ def direct_reply_requires_worker_delivery(
     """Defer long fast replies to the complete, retry-safe worker sender."""
     max_chars = max(400, int(config.get("max_reply_chars", 1200)))
     return len(str(text or "").strip()) > max_chars
-
-
-def reading_urls(text: str) -> list[str]:
-    return [url.rstrip(".,，。)") for url in re.findall(r"""https?://[^\s<>"'\]]+""", text, re.I)]
-
-
-def single_reading_link(text: str) -> str:
-    """A single self-contained reading request, not a new instruction about ongoing work."""
-    urls = reading_urls(text)
-    if len(urls) != 1:
-        return ""
-    # A quote supplies the URL, but only the unquoted request can choose this fast path.
-    request = text.partition("[quoted ")[0].replace(urls[0], "").strip(" \r\n:：,，。.!！?")
-    if not request and "[quoted " in text:
-        return ""
-    if request and not re.fullmatch(
-        r"(?:please\s+|plz\s+)?(?:(?:summari[sz]e|summary|read)(?:\s+this)?(?:\s+(?:post|link))?"
-        r"|(?:make|create|generate)\s+(?:a\s+)?(?:chinese\s+)?pdf"
-        r"|(?:请|帮我)?(?:总结|摘要|概括|做成\s*pdf)(?:一下|这篇)?)",
-        request, re.I,
-    ):
-        return ""
-    return urls[0]
 
 
 def inbox_reading_link(config: dict[str, Any], row: dict[str, Any]) -> str:
@@ -7723,7 +7742,7 @@ def interruption_routes_compatible(candidate: dict[str, Any], incoming: dict[str
     related_task_id = str(incoming_route.get("active_task_id") or "").strip()
     if relation == "interrupt" and related_task_id == str(candidate.get("id") or ""):
         return True
-    if incoming_route.get("standalone_source_card"):
+    if independent_inbox_source(candidate, incoming):
         return False
 
     if passive_video_publish_followup_compatible(candidate, incoming):
@@ -7744,17 +7763,6 @@ def interruption_routes_compatible(candidate: dict[str, Any], incoming: dict[str
         return True
     if incoming_kind in NON_INTERRUPTIBLE_ROUTE_KINDS:
         return False
-    if candidate_kind == incoming_kind == "research_or_summary":
-        previous = candidate.get("message_ledger") or []
-        current = incoming.get("message_ledger") or []
-        if len(current) == 1 and isinstance(current[0], dict):
-            link = single_reading_link(str(current[0].get("text") or ""))
-            previous_urls = {
-                url for item in previous if isinstance(item, dict)
-                for url in reading_urls(str(item.get("text") or ""))
-            }
-            if link and previous_urls and link not in previous_urls:
-                return False
     if candidate_kind and candidate_kind == incoming_kind:
         return True
     if {candidate_kind, incoming_kind} <= {"story_or_script", "generate_video"}:

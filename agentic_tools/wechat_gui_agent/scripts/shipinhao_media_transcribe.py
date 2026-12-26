@@ -1448,6 +1448,46 @@ def resolve_whisper_model(requested: str) -> str:
     return "large-v2" if "large-v2" in available else "medium"
 
 
+def original_cache_matches(profile: dict[str, Any], cached: dict[str, Any], media: Path) -> bool:
+    if not profile.get("object_id") or cached.get("object_id") != profile["object_id"]:
+        return False
+    if cached.get("input_kind") not in {"card_media_url", "exact_sph_share_link"}:
+        return False
+    if cached.get("input_kind") == "exact_sph_share_link" and not cached.get("content_identity_verified"):
+        return False
+    if any(profile.get(k) and cached.get(k) and profile[k] != cached[k] for k in ("title", "author")):
+        return False
+    if media.is_symlink() or media.parent.is_symlink() or cached.get("media_filename", "source.mp4") != media.name:
+        return False
+    return bool(cached.get("media_sha256") and cached["media_sha256"] == sha256_file(media))
+
+
+def exact_cached_download(
+    profile: dict[str, Any], cache_root: Path, output_dir: Path, model: str,
+) -> dict[str, Any] | None:
+    """Reuse an intact original before resolving an expiring share link or opening a player."""
+    identity = str(profile.get("object_id") or "")
+    if not identity or safe_component(identity) != identity:
+        return None
+    directory = cache_root / identity
+    media = directory / "source.mp4"
+    if directory.is_symlink() or media.is_symlink() or not media.is_file():
+        return None
+    with exclusive_lock(directory / ".lock"):
+        cached = find_cached_transcript(directory, resolve_whisper_model(model))
+        if not original_cache_matches(profile, cached, media):
+            return None
+        public = {k: v for k, v in profile.items() if k not in {"media_urls", "cover_urls"}}
+        for key in ("title", "author"):
+            public[key] = public.get(key) or cached.get(key, "")
+        return write_result({
+            **cached_result(cached, directory, output_dir),
+            "status": "cached", "read_only": True, "public_actions": False,
+            "source_scope": "one exact WeChat Finder card", "profile": public,
+            "cache_key": identity, "verified_cached_original": True, "warnings": [],
+        }, output_dir)
+
+
 def run_pipeline(
     source_text: str,
     output_dir: Path,
@@ -1480,6 +1520,10 @@ def run_pipeline(
     share_resolution_warning = ""
     login_required = False
     share_url = str(profile.get("share_url") or "").strip()
+    if not captured_audio and not capture_manifest and (share_url or not profile.get("media_urls")):
+        offline = exact_cached_download(profile, cache_root, output_dir, model)
+        if offline:
+            return offline
     if share_url:
         try:
             profile = merge_resolved_share_profile(profile, resolve_sph_share_profile(share_url))
@@ -1609,6 +1653,12 @@ def process_locked(
     capture_sha256 = sha256_file(captured_audio) if captured_audio else ""
     cached = find_cached_transcript(cache_dir, requested_model, capture_sha256=capture_sha256)
     if cached:
+        # A failed early match must not fall through to a less strict cache hit.
+        original = cache_dir / "source.mp4"
+        if cached.get("input_kind") in {"card_media_url", "exact_sph_share_link"} and original.is_file():
+            if not original_cache_matches(profile, cached, original):
+                result["pipeline_stage"] = "cache_validation"
+                raise ValueError("cached original does not match this Finder item")
         result.update(cached_result(cached, cache_dir, output_dir))
         result["status"] = "cached"
         result.pop("pipeline_stage", None)

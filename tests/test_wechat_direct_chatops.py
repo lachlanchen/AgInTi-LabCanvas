@@ -329,6 +329,28 @@ class WeChatDirectChatopsPolicyTests(unittest.TestCase):
             self.assertIsNone(direct_chatops.maybe_handle_third_party_publish_consent(cfg, row, [row]))
             lookup.assert_not_called()
 
+    def test_outage_history_is_mirrored_without_actions_even_after_initial_empty_poll(self) -> None:
+        cfg = self.base_config()
+        now = int(time.time())
+        state = {"last_local_id": 40, "last_loop_at": datetime.fromtimestamp(now - 86400).isoformat()}
+        old = dict(self.row("Publish it", local_id=41), create_time=now - 72000)
+        fresh = dict(self.row("New question", local_id=42), create_time=now)
+        with (
+            mock.patch.object(direct_chatops, "read_new_messages", side_effect=[[], [old, fresh]]),
+            mock.patch.object(direct_chatops, "sync_row_to_mirror") as mirror,
+            mock.patch.object(direct_chatops, "response_skip_reason", return_value="test") as route,
+            mock.patch.object(direct_chatops, "organizer_ack_candidate", return_value="") as ack,
+        ):
+            direct_chatops.run_once(cfg, state, send=False, no_decrypt=True)
+            result = direct_chatops.run_once(cfg, state, send=False, no_decrypt=True)
+        self.assertEqual(mirror.call_count, 2)
+        self.assertEqual(mirror.call_args_list[0].args[1]["history_only"], "outage_recovery")
+        route.assert_called_once_with(cfg, state, fresh)
+        self.assertEqual(ack.call_args.args[2], [fresh])
+        self.assertEqual(state["last_local_id"], 42)
+        self.assertEqual(result["metrics"]["outage_history_only"], 1)
+        self.assertEqual(direct_chatops.inflight_message_refs(state), [])
+
     def test_monitor_checkpoints_and_defers_inbound_after_fast_agent_failure(self) -> None:
         config = self.base_config()
         state_path = Path(self._tmpdir.name) / "direct.state.json"

@@ -121,9 +121,21 @@ another workspace does not gate unrelated development checkouts.
    these guard changes. Validate private JSON/JSONL queues and SQLite integrity
    from consistent backups. Do not assume a cloned code repository contains
    chat history, credentials, pending tasks, or successful-send receipts.
+   With intake paused, run `python3 scripts/labcanvas_ledger_check.py` from
+   the checkout. The script requires a separate volume for the private review
+   directory under `~/.local/state/labcanvas/ledger-reviews/`. It copies the
+   locked queues, rejects duplicate or missing identities, backs up the active
+   databases with SQLite's backup API and checks their integrity. A partial
+   directory is not proof of a successful review. It never clears the hold.
 6. Reconcile source message IDs with exact-chat task and delivery records.
    Retain successful sends; inspect uncertain sends against native history.
    Do not replay successful schedules, paid jobs, or publishing operations.
+   After a listener outage longer than `outage_history_seconds` (default 12
+   hours), the first poll saves a fixed cutoff, even if sync has not caught up.
+   Newly discovered rows older than that cutoff go to the mirror as
+   `history_only: outage_recovery`, without an automatic reply or command.
+   Check `outage_history_count` in each listener state. Review specific requests
+   against receipts before any explicit replay. Do not reset all cursors.
 7. Only after that review, explicitly clear the hold:
 
 ```bash

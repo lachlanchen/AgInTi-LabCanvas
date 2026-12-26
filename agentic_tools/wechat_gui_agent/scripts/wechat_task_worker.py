@@ -45,6 +45,7 @@ from wechat_completion_audit import (
 from wechat_document_reader import READABLE_STATUSES as DOCUMENT_READABLE_STATUSES
 from wechat_document_reader import analyze_document, is_document_candidate
 from wechat_message_policy import (
+    independent_inbox_source,
     file_transport_identity,
     has_explicit_video_generation_intent,
     is_no_reply_control,
@@ -66,6 +67,7 @@ from shipinhao_media_transcribe import (
     extract_shipinhao_media_profile,
     load_verified_capture_manifest,
     normalize_identity as normalize_shipinhao_identity,
+    safe_component as shipinhao_cache_component,
     validate_media_url as validate_shipinhao_media_url,
 )
 from wechat_source_recovery import (
@@ -6678,6 +6680,8 @@ def interruption_routes_compatible(target: dict[str, Any], incoming: dict[str, A
     related_task_id = str(incoming_route.get("active_task_id") or "").strip()
     if relation == "interrupt" and related_task_id == str(target.get("id") or ""):
         return True
+    if independent_inbox_source(target, incoming):
+        return False
 
     if passive_video_publish_followup_compatible(target, incoming):
         return True
@@ -8403,6 +8407,39 @@ def deferred_send_priority(task: dict[str, Any]) -> int:
     return 2
 
 
+def extend_queued_read_once(
+    task: dict[str, Any], tasks: list[dict[str, Any]], now: datetime, deadline: datetime, ttl: int,
+) -> bool:
+    """Don't expire a standalone read just because its chat session is still busy."""
+    route = task_route_decision(task)
+    if not (route.get("standalone_source_card") or route.get("standalone_reading_link")):
+        return False
+    if not task.get("chat") or task.get("queue_wait_extended_at") or task.get("claimed_at"):
+        return False
+    if route.get("route_kind") != "research_or_summary" and not (
+        route.get("route_kind") == "file_download_or_save" and route.get("delivery_mode") == "chat_attachment"
+    ):
+        return False
+    # Bound the grace period to one original waiting interval, never now + TTL.
+    created = parse_iso_datetime(str(task.get("created_at") or ""))
+    if not created or created >= deadline or ttl <= 0:
+        return False
+    extended = deadline + min(deadline - created, timedelta(seconds=ttl))
+    if now >= extended:
+        return False
+    for active in tasks:
+        if active.get("status") != CLAIMED_STATUS or active.get("chat") != task["chat"]:
+            continue
+        claimed = parse_iso_datetime(str(active.get("claimed_at") or ""))
+        if not claimed or claimed > deadline or not active.get("worker_id") or stale_in_progress(active, now):
+            continue
+        task["expires_at"] = extended.isoformat(timespec="seconds")
+        task["queue_wait_extended_at"] = now.isoformat(timespec="seconds")
+        task["queue_wait_blocked_by"] = active.get("id")
+        return True
+    return False
+
+
 def expire_stale_queue_entries(tasks: list[dict[str, Any]], now: datetime) -> bool:
     """Expire ordinary backlog while preserving explicit long-running states."""
     pending_ttl = int(os.environ.get("WECHAT_WORKER_PENDING_TASK_TTL_SECONDS", DEFAULT_PENDING_TASK_TTL_SECONDS))
@@ -8440,6 +8477,9 @@ def expire_stale_queue_entries(tasks: list[dict[str, Any]], now: datetime) -> bo
             if created and ttl >= 0:
                 deadline = created + timedelta(seconds=ttl)
         if ttl < 0 or deadline is None or now <= deadline:
+            continue
+        if status == "pending" and extend_queued_read_once(task, tasks, now, deadline, ttl):
+            changed = True
             continue
         task["status"] = expired_status
         task["expired_at"] = now.isoformat(timespec="seconds")
@@ -13304,9 +13344,26 @@ def native_article_title(source_text: str) -> str:
     return ""
 
 
+def blocked_channel_card(task: dict[str, Any]) -> dict[str, Any]:
+    """Only use the exact failed download, never a different card in recent history."""
+    route = task_route_decision(task)
+    if route.get("route_kind") != "file_download_or_save" or route.get("delivery_mode") != "chat_attachment":
+        return {}
+    preflight = task.get("preflight") or {}
+    finder = preflight.get("shipinhao_media_transcript") if isinstance(preflight, dict) else None
+    if not isinstance(finder, dict) or finder.get("status") not in {"failed", "no_media_url"}:
+        return {}
+    profile = finder.get("profile")
+    if not isinstance(profile, dict) or not profile.get("object_id"):
+        return {}
+    if profile["object_id"] != shipinhao_profile_for_task(task).get("object_id"):
+        return {}
+    return profile
+
+
 def should_prepare_shipinhao_comment_intel(task: dict[str, Any]) -> bool:
     if not task_is_research_summary(task):
-        return False
+        return bool(blocked_channel_card(task))
     text = source_recovery_task_text(task).casefold()
     markers = [
         "shipinhao",
@@ -14291,7 +14348,10 @@ def prepare_shipinhao_media_transcript_preflight(task: dict[str, Any], artifact_
         command.extend(["--recovered-share-url", retained[0]])
     command.append("--json")
     timeout = max(60, int_or_none(os.environ.get("WECHAT_SHIPINHAO_PIPELINE_TIMEOUT_SECONDS")) or 2100)
-    if retained or profile.get("media_urls") or profile.get("cover_urls") or profile.get("share_url") or capture_manifest:
+    identity = str(profile.get("object_id") or "")
+    has_original = bool(identity and identity == shipinhao_cache_component(identity)
+                        and (SHIPINHAO_MEDIA_CACHE_ROOT / identity / "source.mp4").is_file())
+    if retained or profile.get("media_urls") or profile.get("cover_urls") or profile.get("share_url") or capture_manifest or has_original:
         # Try exact media and the native share link before expensive mirror search.
         initial_command = command
         if (not retained and not capture_manifest and not profile.get("share_url")
@@ -15182,11 +15242,12 @@ def attach_audio_transcript_reference(task: dict[str, Any], result: dict[str, An
 def prepare_shipinhao_comment_intel_preflight(task: dict[str, Any], artifact_dir: Path) -> dict[str, Any]:
     output_dir = artifact_dir / "shipinhao_comment_intel"
     output_dir.mkdir(parents=True, exist_ok=True)
+    blocked = blocked_channel_card(task)
     manifest: dict[str, Any] = {
         "status": "not_available",
         "tool": str(SHIPINHAO_COMMENT_INTEL_SCRIPT),
         "rule": "Use comment evidence only as auxiliary context; do not claim the video was watched unless media/transcript was also available.",
-        "access_ladder": shipinhao_content_access_ladder(task, output_dir),
+        "access_ladder": [] if blocked else shipinhao_content_access_ladder(task, output_dir),
         "results": [],
     }
     if not SHIPINHAO_COMMENT_INTEL_SCRIPT.exists():
@@ -15196,7 +15257,14 @@ def prepare_shipinhao_comment_intel_preflight(task: dict[str, Any], artifact_dir
         return manifest
 
     timeout = max(10, int_or_none(os.environ.get("WECHAT_SHIPINHAO_COMMENT_INTEL_TIMEOUT_SECONDS")) or 240)
-    comment_json_paths = extract_shipinhao_comment_json_paths(task)
+    if blocked:
+        # Do not follow paths in chat text, scan for services, or run another
+        # long media lookup while preparing a limited answer to a blocked card.
+        timeout = min(timeout, 10)
+        comment_json_paths = discover_shipinhao_comment_json_paths(task, exact_profile=blocked)[:1]
+        manifest["rule"] += " Identify caption/comments as such. They are not a transcript or a delivered video."
+    else:
+        comment_json_paths = extract_shipinhao_comment_json_paths(task)
     for index, source_path in enumerate(comment_json_paths, start=1):
         result = run_shipinhao_comment_intel(
             [
@@ -15216,8 +15284,8 @@ def prepare_shipinhao_comment_intel_preflight(task: dict[str, Any], artifact_dir
         manifest["results"].append(result)
 
     if not manifest["results"]:
-        profile = extract_shipinhao_comment_profile(task)
-        api_url = shipinhao_comment_api_url(discover=bool(profile.get("object_id") and profile.get("nonce_id")))
+        profile = blocked or extract_shipinhao_comment_profile(task)
+        api_url = shipinhao_comment_api_url(discover=bool(not blocked and profile.get("object_id") and profile.get("nonce_id")))
         if api_url and profile.get("object_id") and profile.get("nonce_id"):
             result = run_shipinhao_comment_intel(
                 [
@@ -15258,7 +15326,8 @@ def prepare_shipinhao_comment_intel_preflight(task: dict[str, Any], artifact_dir
                 "Do not ask the user to verify. Use the source-recovery exact-title/object-id queries, exact same-chat cached media, "
                 "or an already-running wx_channel/native capture source. If none yields content, return a concise evidence-limited summary."
             )
-            manifest["native_capture"] = shipinhao_native_capture_plan(output_dir)
+            if not blocked:
+                manifest["native_capture"] = shipinhao_native_capture_plan(output_dir)
             if shipinhao_public_yuanbao_requested(task):
                 manifest["yuanbao_public_action"] = {
                     "requested": True,
@@ -15486,8 +15555,10 @@ def extract_shipinhao_comment_json_paths(task: dict[str, Any]) -> list[Path]:
     return unique[:6]
 
 
-def discover_shipinhao_comment_json_paths(task: dict[str, Any]) -> list[Path]:
-    profile = extract_shipinhao_comment_profile(task)
+def discover_shipinhao_comment_json_paths(
+    task: dict[str, Any], *, exact_profile: dict[str, Any] | None = None,
+) -> list[Path]:
+    profile = exact_profile or extract_shipinhao_comment_profile(task)
     roots: list[Path] = [
         PRIVATE / "shipinhao_comment_data",
         PRIVATE / "external" / "wx_channel" / "comment_data",
@@ -15523,7 +15594,9 @@ def discover_shipinhao_comment_json_paths(task: dict[str, Any]) -> list[Path]:
             try:
                 if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
                     continue
-                score = shipinhao_comment_json_match_score(path, profile)
+                if exact_profile and (path.is_symlink() or not path.resolve().is_relative_to(resolved_root)):
+                    continue
+                score = shipinhao_comment_json_match_score(path, profile, require_object_id=bool(exact_profile))
                 if score > 0:
                     scored.append((score, path.stat().st_mtime, path.resolve()))
             except OSError:
@@ -15532,7 +15605,7 @@ def discover_shipinhao_comment_json_paths(task: dict[str, Any]) -> list[Path]:
     return [item[2] for item in scored[:6]]
 
 
-def shipinhao_comment_json_match_score(path: Path, profile: dict[str, str]) -> int:
+def shipinhao_comment_json_match_score(path: Path, profile: dict[str, str], *, require_object_id: bool = False) -> int:
     try:
         payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
@@ -15543,6 +15616,8 @@ def shipinhao_comment_json_match_score(path: Path, profile: dict[str, str]) -> i
     payload_nonce = str(payload.get("objectNonceId") or payload.get("object_nonce_id") or "")
     wanted_object = str(profile.get("object_id") or "")
     wanted_nonce = str(profile.get("nonce_id") or "")
+    if require_object_id and (not wanted_object or payload_object != wanted_object):
+        return 0
     if wanted_object and payload_object and wanted_object != payload_object:
         return 0
     if wanted_nonce and payload_nonce and wanted_nonce != payload_nonce:

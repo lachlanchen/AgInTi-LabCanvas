@@ -3665,6 +3665,39 @@ stderr: noisy internal trace
         self.assertEqual(Path(results[0]["source_path"]).name, "exact.json")
         self.assertEqual(results[0]["summary"]["title"], "Exact video")
 
+    def test_blocked_channel_download_can_use_only_exact_comment_evidence(self) -> None:
+        worker = load_worker()
+        profile = {"object_id": "1234567890", "title": "Same title", "author": "Creator"}
+        finder = {"status": "failed", "error_code": "yuanbao_login_required", "profile": profile}
+        task = {
+            "route_decision": {"route_kind": "file_download_or_save", "delivery_mode": "chat_attachment"},
+            "request": "Current coalesced request:\n<finderFeed><objectId>1234567890</objectId>"
+                       "<desc>Same title</desc></finderFeed>\n\nRecent history:\n",
+            "preflight": {"shipinhao_media_transcript": finder},
+        }
+        self.assertTrue(worker.should_prepare_shipinhao_comment_intel(task))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comments = root / "exports"
+            comments.mkdir()
+            for name, item_id in (("other", "9999999999"), ("no-id", ""), ("exact", "1234567890")):
+                payload = {"objectId": item_id, "title": "Same title", "nickname": "Creator",
+                           "commentInfo": [{"nickname": "A", "content": "Useful comment"}]}
+                (comments / f"{name}.json").write_text(json.dumps(payload))
+            with (
+                mock.patch.dict(worker.os.environ, {"WECHAT_SHIPINHAO_COMMENT_DIRS": str(comments)}),
+                mock.patch.object(worker, "extract_shipinhao_comment_json_paths", side_effect=AssertionError),
+                mock.patch.object(worker, "shipinhao_comment_api_url", side_effect=AssertionError),
+            ):
+                intel = worker.prepare_shipinhao_comment_intel_preflight(task, root / "out")
+            self.assertEqual(intel["status"], "ok")
+            self.assertEqual([Path(x["source_path"]).name for x in intel["results"]], ["exact.json"])
+        self.assertTrue(worker.finder_download_source_blocked(task, {}))
+        finder["profile"] = {**profile, "object_id": "different"}
+        self.assertFalse(worker.should_prepare_shipinhao_comment_intel(task))
+        finder.update(profile=profile, status="cached")
+        self.assertFalse(worker.should_prepare_shipinhao_comment_intel(task))
+
     def test_shipinhao_comment_preflight_marks_missing_source(self) -> None:
         worker = load_worker()
         task = {
@@ -12116,6 +12149,29 @@ stderr: noisy internal trace
         self.assertEqual(task["status"], worker.EXISTING_VIDEO_PUBLISH_PENDING_STATUS)
         self.assertEqual(task["existing_video_publish_poststage"]["message_local_ids"], [64])
         self.assertTrue(task["existing_video_publish_poststage"]["passive_video_intake"])
+
+    def test_worker_second_pass_keeps_independent_cards_and_reading_links(self) -> None:
+        worker = load_worker()
+        tasks = []
+        for i, flag in enumerate(["standalone_source_card"] * 2 + ["standalone_reading_link"] * 2, 1):
+            tasks.append({
+                "id": f"source-{i}", "chat": "Shares",
+                "status": worker.CLAIMED_STATUS if i == 1 else "pending",
+                "source": {"local_id": i, "sender": "member"},
+                "request": f"Read source {i}",
+                "route_decision": {"route_kind": "research_or_summary", flag: True},
+                "message_ledger": [{"text": f"https://example.org/{i}"}],
+            })
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue.jsonl"
+            worker.write_tasks(queue, tasks)
+            self.assertEqual(worker.merge_existing_pending_interruptions(queue), 0)
+            self.assertEqual([t["status"] for t in worker.read_tasks(queue)],
+                             [worker.CLAIMED_STATUS, "pending", "pending", "pending"])
+        tasks[1]["route_decision"].update(active_task_relation="interrupt", active_task_id="source-1")
+        self.assertTrue(worker.same_chat_interruption_target(tasks[0], tasks[1]))
+        tasks[-1]["message_ledger"] = tasks[-2]["message_ledger"]
+        self.assertTrue(worker.interruption_routes_compatible(tasks[-2], tasks[-1]))
 
     def test_worker_merges_consecutive_research_followup_into_active_session(self) -> None:
         worker = load_worker()
@@ -20704,6 +20760,27 @@ NVQNIF+NotoSansCJKjp-Regular-Identity-H CID Type 0C       Identity-H       yes y
         self.assertIsNone(claimed)
         self.assertEqual(stored["status"], "worker_abandoned")
         self.assertNotIn("dead_worker_recovery_count", stored)
+
+    def test_queued_card_gets_one_bounded_wait_behind_live_chat_only(self):
+        worker = load_worker()
+        now = datetime.now().replace(microsecond=0)
+        start = (now - worker.timedelta(seconds=61)).isoformat()
+        limit = (now - worker.timedelta(seconds=1)).isoformat()
+        active = {"id": "busy", "chat": "Shares", "status": worker.CLAIMED_STATUS,
+                  "claimed_at": start, "worker_id": "pid:111"}
+        card = {"id": "card", "chat": "Shares", "status": "pending", "created_at": start,
+                "expires_at": limit, "route_decision": {"route_kind": "file_download_or_save",
+                "delivery_mode": "chat_attachment", "standalone_source_card": True}}
+        other = {**card, "chat": "Other"}
+        publish = {**card, "route_decision": {"route_kind": "publish_video", "standalone_source_card": True}}
+        with mock.patch.object(worker, "process_alive", return_value=True):
+            self.assertTrue(worker.expire_stale_queue_entries([active, card, other, publish], now))
+            self.assertEqual(card["status"], "pending")
+            self.assertEqual(card["queue_wait_blocked_by"], "busy")
+            self.assertEqual(other["status"], "expired_stale")
+            self.assertEqual(publish["status"], "expired_stale")
+            self.assertTrue(worker.expire_stale_queue_entries([active, card], now + worker.timedelta(seconds=60)))
+            self.assertEqual(card["status"], "expired_stale")
 
     def test_claim_next_pending_serializes_active_tasks_per_chat(self) -> None:
         worker = load_worker()
